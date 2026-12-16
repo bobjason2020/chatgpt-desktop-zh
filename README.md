@@ -1,257 +1,165 @@
-# ChatGPT 桌面端简体中文修复指南
+# ChatGPT 桌面端简体中文修复指南（原版，不改安装文件）
 
-> **非官方、可回滚的 Windows 本地修复。** 当前仅针对 Microsoft Store 版 ChatGPT（包名 `OpenAI.Codex`）**26.1212.4238.0 x64** 实测；其他版本请先看[适用版本](#适用版本)。
+> **非官方、本地、可恢复。** 直接让 Microsoft Store 原版 ChatGPT（内部名 `OpenAI.Codex`）加载它自带的中文语言包：不复制应用、不制作“中文版”副本、不修改 `WindowsApps` 中的任何二进制、不需要管理员权限。
 
-[![应用语言为简体中文](docs/assets/language-setting-zh.png)](docs/assets/language-setting-zh.png)
+![中文设置页](docs/assets/language-setting-zh.png)
 
-*图：修复后「设置 → 通用 → 应用语言」显示简体中文，界面本身也已是中文。图片仅截取通用的语言设置行。*
+*实测效果：原版 26.1212.4238.0 x64，界面、菜单与设置均为简体中文。图片只保留通用设置行。*
 
-如果你在设置里选过 **简体中文**，但 ChatGPT 桌面端仍然显示英文；或者你看过“改一个字节就能汉化”的教程，却在当前版本上遇到找不到 `enable_i18n`、修改后闪退等问题，这份指南就是为这个场景准备的。
-
----
-
-## 适用版本
+## 适用版本与前提
 
 | 项目 | 本指南已验证 |
 | --- | --- |
-| 应用 | ChatGPT 桌面端，Microsoft Store 包的内部名 `OpenAI.Codex` |
-| 版本 | **26.1212.4238.0**（x64） |
-| 系统 | Windows 10/11 x64 |
-| 运行依赖 | Node.js 20 或更新（实测 v26.13.1），无需 `npm install` |
-| 测试日期 | 2026-12-15 |
-| 不适用 | 网页版 ChatGPT、macOS/Linux 版、Microsoft Store 自动更新后的新版本 |
+| 应用 | Microsoft Store 版 ChatGPT 桌面端，包名 `OpenAI.Codex`（内核 Codex） |
+| 版本 | **26.1212.4238.0 x64** |
+| 系统 | Windows 11 x64（理论上适用于支持 `Invoke-CommandInDesktopPackage` 的 Windows 10/11 x64） |
+| 运行依赖 | Node.js **22 或更新**（实测 v26.13.1；脚本只用内置 `fetch`/`WebSocket`，无需 `npm install`） |
+| 测试日期 | 2026-12-16 |
+| 不适用 | 网页版、macOS/Linux 客户端；未实测的其他版本或其他语言 |
 
-补丁脚本会自己定位数据并校验完整性，**不靠硬编码偏移**。同结构的其他构建可能直接可用，但只有上表版本经过实测。若代码结构不符合预期，脚本的安全检查会报错并退出，请不要绕过它，先看[适配新版本](#其他版本或补丁失败怎么办)。
+这个修复针对的是：**设置里已经能选“简体中文”，配置也保存成功，但界面主体仍是英文**。在本机环境中，未登录官方账号、走自定义 API 时，Statsig 拿不到远程配置（`NoValues`），于是中文加载开关默认关闭。
 
-> 相关上游问题：[openai/codex#24741](https://github.com/openai/codex/issues/24741)、[openai/codex#52471](https://github.com/openai/codex/issues/52471)。如果官方后来已经修复，优先更新官方客户端或使用官方设置，不必再打补丁。
-
----
-
-## 为什么设置里选“简体中文”不生效
-
-这是当前版本桌面端在特定环境下的一个**语言包门控 bug**：
-
-1. 在 `设置 → 通用 → 应用语言` 选简体中文，应用会把偏好写进 `%USERPROFILE%\.codex\config.toml` 的 `[desktop] localeOverride = "zh-CN"`。语言包也随安装包一起提供，并不缺翻译。
-2. 但渲染界面的 `LocaleProvider` 还要读取远程动态配置 `72216192` 中的 `enable_i18n`。取不到时，这里的本地默认值是 `false`，于是直接跳过中文语言包加载。
-3. 设置页自己的语言列表用的是另一个默认值 `true`，所以下拉框能显示、能保存“简体中文”，主页却一直是英文。原生菜单可能部分变中文，更显得像“只汉化了一半”。
-
-本仓库的修复只针对第 2 步：在**本地副本**里把语言包门控强制设为真，让客户端加载它**本来自带的**中文资源。
-
-> 旧教程（针对 2026 年中版本）让你改 `app.asar` 里的 `enable_i18n` 字节。到了 `26.1212.4238.0`，这个开关只出现在 `webview.asar` 的前端代码里，`app.asar` 里已经没有它了。
-
-更多代码层面的分析、为什么只改会闪退、如何适配新版，见 [技术原理与适配说明](docs/how-it-works.md)。
-
----
-
-## 修复会做什么、不会做什么
-
-**会：**
-
-- 把商店原版应用目录完整复制到 `%LOCALAPPDATA%\Programs\ChatGPT-ZH`，所有修改只发生在副本。
-- 在副本的前端归档 `webview.asar` 中，将中文加载的门控 `let L=t` 改为 `let L=1`（1 个有效载荷字节）。
-- 同步更新 Electron 要求的完整性校验值：ASAR 中该文件的整文件/分块 SHA-256，以及副本启动器 `ChatGPT.exe` 内嵌的 ASAR 头哈希，保证副本能通过启动校验。
-- 自动保留原文件备份，并提供 `verify` / `restore` 命令。
-
-**不会：**
-
-- 不改 `C:\Program Files\WindowsApps` 里的原版，不替换系统签名，不拦截或修改网络请求。
-- 不需要管理员权限，不修改账号、订阅、模型、API 地址；不绕过任何付费、登录或授权检查。
-- 不是官方项目，不保证适用于所有账号模式或其他版本。修改客户端可能受服务条款约束，请自行评估并备份。
-
-> 由于是手工副本，**原来的商店图标依然打开英文原版**。打补丁后请用新创建的“ChatGPT 中文版”快捷方式。副本首次启动可能较慢（实测约 20–40 秒到主界面）。
-
----
-
-## 开始之前
-
-1. 安装 [Node.js](https://nodejs.org/) 20+（终端能运行 `node --version`）。
-2. 下载本仓库，在**仓库根目录**打开 PowerShell。
-3. 确认原版 ChatGPT 已在设置中选过简体中文；建议先启动一次原版。
+> 如果官方更新已经修复了这个问题，或者你的官方账号/网络环境本来就能正常显示中文，不需要本工具。请优先使用官方方案。
 
 ---
 
 ## 快速开始
 
-### 1. 记录原版安装目录
+在仓库根目录打开 PowerShell。整个流程**不需要管理员权限**。
 
-原版正在运行时，可在 PowerShell 里直接从进程取得路径：
+### 1. 在原版里选好简体中文
 
-```powershell
-$exe = Get-Process ChatGPT | Where-Object { $_.Path -like '*\OpenAI.Codex_*\app\ChatGPT.exe' } | Select-Object -First 1 -ExpandProperty Path
-if (-not $exe) { throw '没找到商店原版进程。请先启动一次原版 ChatGPT。' }
-$src = Split-Path -Parent (Split-Path -Parent $exe)   # 含 app、AppxManifest.xml 的包目录
-$src
-```
-
-若输出类似下面的路径，说明找对了：
-
-```text
-C:\Program Files\WindowsApps\OpenAI.Codex_26.1212.4238.0_x64__2p2nqsd0c76g0
-```
-
-也可以手动查：任务管理器 → 详细信息 → `ChatGPT.exe` → 打开文件位置，再向上找到含 `AppxManifest.xml` 的那一层。**版本号或路径字符串可能与你机器不同。**
-
-### 2. 先让官方设置保存“简体中文”
-
-在原版中打开 **Settings → General → App language → 简体中文**（中文菜单为 **设置 → 通用 → 应用语言 → 简体中文**）。此时界面可能仍是英文，这是正常的。
-
-确认配置已经写入：
+打开原版 ChatGPT → **Settings → General → App language → 简体中文**。这时界面可能仍是英文，这是正常的，设置其实已经写入：
 
 ```powershell
 Select-String -LiteralPath "$env:USERPROFILE\.codex\config.toml" -Pattern 'localeOverride'
-# 应能看到：localeOverride = "zh-CN"
+# 应包含：localeOverride = "zh-CN"
 ```
 
-### 3. 彻底退出原版
+### 2. 彻底退出原版，带临时调试端口启动一次
 
-从**系统托盘图标**或菜单选择退出 ChatGPT，而不是只点窗口的 ×。然后在 PowerShell 确认没有残留进程：
+从菜单或托盘退出 ChatGPT，确认没有残留进程：
 
 ```powershell
-Start-Sleep -Seconds 2
 Get-Process ChatGPT -ErrorAction SilentlyContinue | Select-Object Id, Path
 # 应无输出
 ```
 
-### 4. 复制为可写副本
+然后用 Windows 自带的打包应用启动命令，以**原版身份**启动并临时开启本机调试端口：
 
 ```powershell
-$dest = Join-Path $env:LOCALAPPDATA 'Programs\ChatGPT-ZH'
-if (Test-Path -LiteralPath $dest) { throw "目标已存在：$dest。不要覆盖，请先改名或备份旧副本。" }
-
-New-Item -ItemType Directory -Path $dest -ErrorAction Stop | Out-Null
-robocopy.exe $src $dest /E /COPY:DAT /R:1 /W:1 /MT:8 /NP /NFL /NDL /NJH /NJS
-if ($LASTEXITCODE -ge 8) { throw "复制失败，robocopy 退出码：$LASTEXITCODE" }
-Write-Host "已复制到：$dest"
+$pkg = Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1
+if (-not $pkg) { throw '没有找到 Microsoft Store 版 OpenAI.Codex / ChatGPT' }
+$exe = Join-Path $pkg.InstallLocation 'app\ChatGPT.exe'
+Invoke-CommandInDesktopPackage -PackageFamilyName $pkg.PackageFamilyName -AppId 'App' -Command $exe -Args '--remote-debugging-port=9225 --remote-allow-origins=*'
 ```
 
-`robocopy` 的退出码 0–7 都代表成功，所以上面的判断用 `-ge 8`。复制命令里的 `$src` 来自第 1 步，**请保持同一个 PowerShell 窗口**；若中途关掉了终端，请重新启动原版获取 `$src`，或手动把 `$src` 设为第 1 步确认过的完整路径（要带引号）。
+等 ChatGPT 窗口进入可用的主界面（首次可能约 20–40 秒）。调试端口只监听本机回环地址，仅用于下面一次性写入缓存；不要把它暴露到公网，也不要长时间开着。
 
-### 5. 应用补丁并验证
+### 3. 写入中文开关缓存并验证
 
 ```powershell
-node .\tools\patch-chatgpt-zh.mjs apply "$dest\app\resources\webview.asar"
-node .\tools\patch-chatgpt-zh.mjs verify "$dest\app\resources\webview.asar"
+node .\tools\enable-zh.mjs apply
 ```
 
-`apply` 会自动把原始 `webview.asar` 和 `ChatGPT.exe` 备份到 `%LOCALAPPDATA%\Programs\ChatGPT-ZH\backup`。成功时输出应包含：
+脚本会连接原版自己的 Statsig 客户端，写入一个最小的评估缓存，然后自动重载页面并等待界面加载。成功输出类似：
 
 ```text
-Patched gate: webview/assets/async/785732.dc176e03e0.js ...
-launcher integrity: OK
-per-file integrity: OK ...
-patched gate: YES
+本地缓存操作： {"cacheKey":"statsig.cached.evaluations.<用户哈希>",...,"backup":"saved-empty-original",...}
+加载后：界面中文=true；enable_i18n=true；来源=Cache:Recognized
+成功：原版界面已显示中文，而且启动时没有注入脚本。
 ```
 
-如果 `apply` 报错，请把完整输出保留下来提 issue；**不要用十六进制编辑器手动改字节或跳过校验**。
+### 4. 退出调试实例，正常打开原版
 
-### 6. 启动中文版
+从菜单彻底退出这次带调试端口的 ChatGPT（或托盘退出），然后从**原来的开始菜单图标/原版入口**正常打开。
+
+这时不需要调试端口、不需要运行脚本，也不用任何“中文版”快捷方式。可以确认一下：
 
 ```powershell
-Start-Process -FilePath "$dest\app\ChatGPT.exe" -WorkingDirectory "$dest\app"
+Get-Process ChatGPT -ErrorAction SilentlyContinue | Select-Object Id, Path
+# Path 应为 ...\WindowsApps\OpenAI.Codex_...\app\ChatGPT.exe
 ```
 
-启动等待 20–40 秒，看到菜单、侧栏、设置和输入框均为中文即生效。再退出一次并重新启动，确认中文仍然保持。
+---
 
-### 7. 创建快捷方式（可选，推荐）
+## 它到底改了什么
 
-```powershell
-$ws = New-Object -ComObject WScript.Shell
-$dirs = @(
-  [Environment]::GetFolderPath('Desktop'),
-  (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs')
-)
-foreach ($dir in $dirs) {
-  $link = Join-Path $dir 'ChatGPT 中文版.lnk'
-  if (Test-Path -LiteralPath $link) { Write-Host "已存在，跳过：$link"; continue }
-  $sc = $ws.CreateShortcut($link)
-  $sc.TargetPath = "$dest\app\ChatGPT.exe"
-  $sc.WorkingDirectory = "$dest\app"
-  $sc.IconLocation = "$dest\app\resources\chatgpt-app-dark.ico,0"
-  $sc.Description = 'ChatGPT 桌面端 · 简体中文'
-  $sc.Save()
-  Write-Host "已创建：$link"
+只改当前 Windows 用户下**原版 ChatGPT 自己的渲染进程 localStorage 缓存**，写入一条最小的 Statsig 评估结果：
+
+```json
+{
+  "layer_configs": {
+    "72216192": {
+      "rule_id": "local-zh",
+      "value": { "enable_i18n": true, "locale_source": "IDE" }
+    }
+  }
 }
 ```
 
-之后双击桌面/开始菜单里的 **ChatGPT 中文版** 即可。
+这条评估由应用自带的 Statsig SDK 按它真实使用的 `stableID`、缓存键和响应格式保存。随后正常启动时，原版会将其识别为 `Cache:Recognized` 并加载自带的中文界面。
+
+**不会：**
+
+- 不修改 `C:\Program Files\WindowsApps\OpenAI.Codex_*` 里的 `webview.asar`、`ChatGPT.exe` 或任何文件；
+- 不新建应用副本，不写 `Program Files`、`Program Files (x86)` 或 `%LOCALAPPDATA%\Programs` 下的新程序；
+- 不需要管理员/UAC、不停止服务、不改注册表、不改系统代理、不拦截网络；
+- 不修改账号、模型、API 配置，不绕过订阅或授权；
+- 不是官方项目，不保证适用于其他版本。
+
+为什么这么修、为什么不是改二进制、如何恢复与排错，见 [技术原理](docs/how-it-works.md)。
 
 ---
 
-## 验证与回滚
+## 验证范围
 
-### 再次校验
+在本机 `OpenAI.Codex 26.1212.4238.0` 上实际验证：
 
-```powershell
-node .\tools\patch-chatgpt-zh.mjs verify "$env:LOCALAPPDATA\Programs\ChatGPT-ZH\app\resources\webview.asar"
-```
+- 清除缓存后原版为英文，Statsig 层为 `NoValues`；
+- `apply` 后重载：界面完整中文，`enable_i18n=true`，来源 `Cache:Recognized`；
+- 再运行一次 `apply`：幂等，不重复覆盖原始备份；
+- `restore` 后重载：恢复为修改前英文状态；再次 `apply` 又恢复中文；
+- 彻底退出并正常启动两次：**从日常入口打开原版即为中文，无调试端口、无脚本注入**；
+- 原版 `webview.asar`、`ChatGPT.exe` 的 SHA-256、文件所有者、DACL 全部与操作前一致；测试过程中临时添加的权限/标签最后都已还原。
 
-退出码为 0 且看到 `per-file integrity: OK`、`launcher integrity: OK`、`patched gate: YES` 即正常。
-
-### 恢复副本为英文/原样
-
-先在“文件 → 退出 ChatGPT”中完全退出中文版，然后：
-
-```powershell
-$target = "$env:LOCALAPPDATA\Programs\ChatGPT-ZH\app\resources\webview.asar"
-node .\tools\patch-chatgpt-zh.mjs restore $target
-
-# 恢复后可以重新打补丁，工具会再次校验
-node .\tools\patch-chatgpt-zh.mjs apply $target
-node .\tools\patch-chatgpt-zh.mjs verify $target
-```
-
-`restore` 会把 `backup\webview.asar.orig` 和 `backup\ChatGPT.exe.orig` 写回副本。不想保留副本时，直接退出相关进程并删除 `%LOCALAPPDATA%\Programs\ChatGPT-ZH` 与新建的两个快捷方式即可；原版不受影响。副本运行时另建了 `%APPDATA%\Codex`、`%LOCALAPPDATA%\Codex` 资料目录，如确认不需要可一并清理。
-
-> 本机实测过完整流程：恢复备份 → 文件哈希与商店原版一致 → 重新 `apply` → 重启后仍为中文。
+未逐一验证：其他版本、官方登录账号、清空应用数据后的情形、插件与其他语言。请先备份并在自己的环境确认。
 
 ---
 
-## 常见问题与排错
+## 恢复原样
 
-**Q：启动后还是英文？**
-
-先确认原版设置里确实选中了简体中文并写入了 `config.toml`。仍不行时，把 `verify` 的完整输出和 `%LOCALAPPDATA%\Codex\Logs` 里最新日志的末尾贴到 issue（自行删除敏感信息）。
-
-**Q：应用启动即闪退，日志或转储里有 `Integrity check failed for asar archive`？**
-
-不要继续手改。说明只改了归档或只更新了一层哈希。执行：
+先把当前正常运行的 ChatGPT 退出，然后按“快速开始”第 2 步带调试端口启动原版，再运行：
 
 ```powershell
-node .\tools\patch-chatgpt-zh.mjs restore "$env:LOCALAPPDATA\Programs\ChatGPT-ZH\app\resources\webview.asar"
-node .\tools\patch-chatgpt-zh.mjs apply "$env:LOCALAPPDATA\Programs\ChatGPT-ZH\app\resources\webview.asar"
+node .\tools\enable-zh.mjs restore
 ```
 
-**Q：`apply` 说找不到 gate / 版本不匹配？**
-
-你的应用结构不是这个经过验证的构建，硬改偏移很危险。先确认原版是否已修复或升级；若没有，按[技术原理与适配说明](docs/how-it-works.md)自行分析，或带版本号提 issue。**本脚本只会在完整匹配时才动手。**
-
-**Q：为什么原桌面图标还是英文？**
-
-因为原版没被改。请用新快捷方式。如果你不想保留副本，按上面的回滚步骤删除即可。
-
-**Q：第一次打开好久都停在启动画面？**
-
-本机副本首次建立独立资料目录时实测约 20–40 秒，之后会进入主界面；若超过 1 分钟仍卡住，查看日志确认是否在扫描大型工作区或被杀毒软件拦截。
-
-**Q：它会自动跟着商店更新吗？**
-
-不会。商店更新的是原版目录，副本是固定版本。确认新版本兼容后，再重新从新原版复制并应用。若副本内出现自动更新导致语言失效，不要对更新后的文件直接 `restore`（旧备份可能与新版本不匹配）；请先从新原版重新复制并按指南适配，或临时改用原版。
-
-**Q：修改客户端安全吗？会上传数据吗？**
-
-本仓库的脚本是纯文本、无第三方依赖、无网络请求的 Node 脚本，只改界面语言加载并维护哈希。但修改非官方客户端可能受服务条款限制，且副本是本地未签名修改版，请只为学习/个人使用自行评估风险；不要把修改后的 `ChatGPT.exe` 再分发给别人。
-
-**Q：可以用于繁体中文、日文吗？**
-
-同一门控影响多个语言包，强制打开后语言由 `localeOverride` 决定；但本指南只在 `zh-CN` 上验证，其他语言未测试。
+- 如果原版原本没有 Statsig 缓存（大多数中文不生效的自定义 API 环境就是如此），`restore` 会删除本工具写入的条目及备份标记；重载后回到英文原状。之后正常退出、重开即可。
+- 如果原本已有真实的 Statsig 缓存，`apply` 前会把它备份到 `localStorage` 的私有键 `__chatgpt_zh_cache_backup__.*`；`restore` 会原样还原缓存及修改时间元数据。
+- 只想彻底移除本工具：使用 `restore` 后再退出调试实例。也可以在退出 ChatGPT 后清除该应用的网站/本地存储数据（这会重置本地缓存类设置）。
 
 ---
 
-## 已验证范围
+## 常见问题
 
-- 在 Windows x64、`OpenAI.Codex 26.1212.4238.0` 的本地副本上：启动正常，顶部菜单（文件/编辑/视图/帮助）、侧栏、设置页、输入框均为中文；已有会话和自定义模型配置可见；彻底退出并重新启动后仍为中文。
-- 补丁前后的 ASAR 文件完整性、分块哈希和启动器内嵌哈希均通过校验。
-- 未逐一验证：其他版本、其他系统语言、官方账号登录态的云端会话、发消息给模型的实际生成（本机使用自定义 API 提供商）、插件/自动更新等扩展功能。请在自己的环境先在副本中确认。
+**Q：更新后失效了？**
+可能。该方法依赖此构建的 Statsig 缓存格式、层 ID 与用户 `stableID`。应用更新可能改变内部结构；退出登录换账号、清除应用数据、重装也会让缓存键或内容改变。重新按“快速开始”运行一次即可；若层 ID 或 SDK 结构变化，脚本会报错而不是盲目写入。
+
+**Q：脚本会联网上传数据吗？**
+脚本只访问 `http://127.0.0.1:9225` 上的本机 DevTools 协议，不发起外部网络请求。但它会临时开启本机调试端口；仅建议在自己的可信电脑上运行，完成后立刻退出该调试实例。不要在多人共用或不受信任的机器上运行，也不要把 9225 端口转发到外部。
+
+**Q：为什么不用改归档或做副本了？**
+修改原安装的二进制会被 WindowsApps 的完整性/系统保护拦截；做副本能生效但会增加目录、快捷方式和更新后重新打补丁的维护成本。写原版自己的 Statsig 缓存更快、侵入更小。详细分析见 [docs/how-it-works.md](docs/how-it-works.md)。
+
+**Q：需要管理员/UAC 吗？**
+不需要。脚本工作在原版进程自己的窗口上下文内，写的是当前用户的应用缓存。部分企业策略可能禁用打包应用调试或限制开发者功能，这种情况下 `Invoke-CommandInDesktopPackage` 或 DevTools 端口可能不可用。
+
+**Q：`apply` 后显示成功但界面仍是英文？**
+确认原版设置里确实保存了 `localeOverride = "zh-CN"`，且运行的是上述版本。重新运行 `apply` 并查看输出里的 `layerEnabled` 与 `layerSource`；若 `layerEnabled=false`，检查原版是否在运行期间覆盖了缓存。提交 issue 时附上脚本完整输出（不要泄露会话内容或账号信息）。
+
+**Q：这是官方认可的方式吗？**
+不是。它利用的是当前构建未公开的内部 Statsig/DevTools 行为，仅作为本地过渡方案；有安全或合规顾虑请直接使用原版官方设置或等待官方修复。
 
 ---
 
@@ -259,19 +167,15 @@ node .\tools\patch-chatgpt-zh.mjs apply "$env:LOCALAPPDATA\Programs\ChatGPT-ZH\a
 
 ```text
 .
-├─ README.md                       # 本指南
-├─ LICENSE                         # MIT License
-├─ .gitignore
+├─ README.md
+├─ LICENSE                         # MIT
 ├─ docs/
-│  ├─ how-it-works.md              # 原理、完整性校验与适配新版本
-│  └─ assets/
-│     └─ language-setting-zh.png   # 脱敏后的简体中文设置示意图
+│  ├─ how-it-works.md              # 原理、验证记录、限制
+│  └─ assets/language-setting-zh.png
 └─ tools/
-   └─ patch-chatgpt-zh.mjs         # 校验 / 打补丁 / 回滚 脚本
+   └─ enable-zh.mjs               # apply / restore，仅用 Node 内置 API
 ```
 
-## 致谢与说明
+## 免责声明
 
-- 感谢 [openai/codex#24741](https://github.com/openai/codex/issues/24741) 和 [openai/codex#52471](https://github.com/openai/codex/issues/52471) 中提供根因线索的社区用户。
-- 本仓库与 OpenAI 无关，不包含官方源码或授权材料；截图仅作效果说明。
-- 本仓库代码与文档采用 [MIT License](LICENSE) 开源。
+本仓库与 OpenAI、Microsoft 无关，不包含官方源码或授权材料。修改客户端运行数据可能受适用服务条款约束；仅供学习与个人使用。若官方后续提供了正式语言修复，建议优先采用官方版本。

@@ -1,170 +1,145 @@
-# 技术原理与适配说明
+# 技术原理、验证与限制
 
-本文记录 `OpenAI.Codex 26.1212.4238.0`（x64，Microsoft Store 版 ChatGPT 桌面端）的本地化门控分析，以及补丁脚本为什么必须同时处理归档和启动器。文中的文件名、偏移和哈希**只对应这个构建**，不能直接套到其他版本。
+本文记录 `OpenAI.Codex 26.1212.4238.0`（x64，Microsoft Store 版 ChatGPT 桌面端）上实际验证成功的方法。它只写当前用户下的原版渲染进程 localStorage，不修改安装包。
 
-## 1. 现象背后的代码路径
+## 1. 三个关键事实
 
-### 1.1 语言偏好已经保存
+### 1.1 语言偏好已经保存，语言包也在本机
 
-用户在设置页选择简体中文后，`%USERPROFILE%\.codex\config.toml` 会写入：
+在界面中选择中文后，应用会写入 `%USERPROFILE%\.codex\config.toml`：
 
 ```toml
 [desktop]
 localeOverride = "zh-CN"
 ```
 
-因此“下拉框里是简体中文，但界面没变”不是设置没保存，也不是系统区域设置或中文语言包缺失。
+安装包本身带有简体中文界面资源。问题不在翻译缺失或设置没有保存。
 
-### 1.2 设置页与界面加载器用了两个不同的默认值
+### 1.2 界面实际读取的是 Statsig 的 **Layer**，不是 Dynamic Config
 
-在 `app\resources\webview.asar` 的前端 bundle 里：
+在本构建中，`LocaleProvider` 通过内部 Statsig hooks 模块的 `O` 导出读取 `72216192`：
 
-- **语言下拉框**读取动态配置 `72216192` 的 `enable_i18n` 时默认给 `true`：
-
-  ```js
-  if (getConfig("72216192")?.get("enable_i18n", true) === false) return null;
-  // 否则返回语言列表；因此“简体中文”总能被看到和选中。
-  ```
-
-- **真正加载语言包的 `LocaleProvider`** 在同一个键上默认给 `false`。这个版本的核心逻辑（压缩后的变量名随版本可能变化）相当于：
-
-  ```js
-  let t = remoteConfig?.get("enable_i18n", false);
-  let L = t;                 // L 是语言包加载门控
-  // ...
-  if (!L) {
-    // 不加载 messages，回退英文
-  }
-  ```
-
-`enable_i18n` 来自远程 Statsig 配置（动态配置 ID `72216192`）。未登录官方账号、使用自定义 API 提供商或启动时无法取得配置的环境，拿不到对应的评测值，`false` 默认值就生效。原生主进程菜单是另一套逻辑，可能已按 `localeOverride` 显示中文；这解释了“菜单里是中文、主页面却是英文”的割裂现象。
-
-截至 2026-12-15 的调研，上游 [openai/codex#24741](https://github.com/openai/codex/issues/24741) 与 [openai/codex#52471](https://github.com/openai/codex/issues/52471) 仍在开放，后者还讨论了离线/API 模式下拿不到 Statsig 值的问题。
-
-### 1.3 为什么旧教程改 `app.asar` 没用了
-
-对 `26.1212.4238.0` 的实际归档扫描结果：
-
-| 归档 | 大小 | 文件数 | 含 `enable_i18n` 的条目 |
-| --- | ---: | ---: | --- |
-| `app.asar` | 29,280,957 字节 | 723 | **0** |
-| `webview.asar` | 437,013,672 字节 | 15,147 | 4 个前端 JS 文件 |
-
-`webview.asar` 的 4 处命中里，3 处是出现于不同前端块的语言选择列表逻辑，默认值是 `true`；只有 `webview/assets/async/785732.dc176e03e0.js` 里的是决定是否加载本地化 messages 的 `LocaleProvider`，默认值是 `false`。旧教程针对旧版 `app.asar` 的位置和语法，在当前构建已不适用。
-
-## 2. 本补丁改了什么
-
-入口 bundle：`webview/assets/async/785732.dc176e03e0.js`（9,290,907 字节）。在其中定位到唯一的 `LocaleProvider` 门控并变为：
-
-```diff
-- let L=t,U=D?.get("locale_source","IDE")
-+ let L=1,U=D?.get("locale_source","IDE")
+```js
+// O 的实现调用：client.getLayer(name, options)
+const D = p.O("72216192");
+const enabled = D?.get("enable_i18n", false); // 默认 false
+const localeSource = D?.get("locale_source", "IDE");
 ```
 
-也就是说，不再依赖远程 `enable_i18n` 的值，直接把加载门控 `L` 设为真值常量 `1`，让客户端加载其自带的 `zh-CN` 语言块。`localeOverride = "zh-CN"` 仍负责决定目标语言，因此**没有硬编码中文文本，也没有联网替换资源**。
+`enable_i18n` 才决定是否加载内置语言包。设置页的语言选择器使用另一个默认值 `true`，并调用 `getDynamicConfig` 读取远程配置。于是会出现“设置里能选、能保存，界面仍回退英文”。
 
-只修改了一个内容字节，因为 `t` 和 `1` 都是单字符，文件大小、ASAR 偏移、JSON 长度都保持不变。在本次构建中，该字节位于归档绝对偏移 `207010878`（相对入口文件偏移 `5559333`）。**这些数字不要复用到其他构建。**
-
-## 3. Electron 的两层 ASAR 完整性校验
-
-这是当前版本最容易踩坑的地方：**只改那一个字节，或只更新 ASAR 头里的哈希，都会直接闪退。**
-
-### 3.1 归档内逐文件校验
-
-`webview.asar` 头是一个 JSON，`files` 树中的每个条目带：
+本机在未登录官方账号、使用自定义 API 的环境下，Statsig layer `72216192` 返回：
 
 ```json
 {
-  "size": 9290907,
-  "offset": "197389517",
-  "integrity": {
-    "algorithm": "SHA256",
-    "hash": "<整文件 SHA-256>",
-    "blockSize": 4194304,
-    "blocks": ["<第 1 块 SHA-256>", "<第 2 块 SHA-256>", "<第 3 块 SHA-256>"]
-  }
+  "name": "72216192",
+  "details": { "reason": "NoValues" },
+  "__value": {}
 }
 ```
 
-本构建中该入口文件的旧值/新值：
+本地没有可用的远程评估。值得注意的是：只覆盖 `getDynamicConfig` 无效；必须让 `getLayer("72216192")` 返回带 `enable_i18n: true` 的 layer。
 
-| 字段 | 修补前 | 修补后 |
-| --- | --- | --- |
-| `integrity.hash` | `a9133c352e30584a54584925547cdfc452a8087781507ca031b239601c6c0b3b` | `678dacf55df5829c25941a7606871e60e96dcb65ac06247e491c79b567e57053` |
-| `integrity.blocks[1]` | `4fba9db549391f78f40db28a64363e9a6e00c13d5dfa3a4e646c85c5f68ce1af` | `0e4b4a6e3dce31b3df5d38bc84709ab2e064c3c4c45bc13225c97852bf25141a` |
+### 1.3 原版启动时可以使用 Statsig 的本地缓存
 
-整文件和分块哈希都用原文件验证过与实际 SHA-256 一致。`blocks[0]` 和 `blocks[2]` 对应的分块没有改动，所以无需更改。
+此构建的 Statsig SDK 在初始化时读取缓存。命中后 `getLayer` 的详情 Reason 为 `Cache:Recognized`，值来自缓存里的 `layer_configs["72216192"]`。正常启动不需要调试端口或注入脚本。
 
-### 3.2 启动器内嵌的“归档头哈希”
+## 2. 缓存格式
 
-`ChatGPT.exe` 尾部嵌有 Electron 的完整性清单（ASCII JSON），包含两个条目：
+Statsig 4.2.0 的 `EvaluationsDataAdapter` 以 `statsig.cached.evaluations.<hash>` 为键保存在渲染进程 localStorage。可以从原版自身取得当前用户对应的键：
+
+```js
+const inst = Object.values(window.__STATSIG__.instances)[0];
+const cacheKey = inst.dataAdapter._getCacheKey(inst._user);
+const stableID = inst._user.customIDs.stableID;
+```
+
+本机某次运行的键为 `statsig.cached.evaluations.3849523280`，但**这个后缀属于特定账号或本地用户，不应硬编码**。哈希随用户标识、稳定 ID 或 SDK 变化而变化。
+
+需要保存的外层对象：
 
 ```json
-[
-  {"file":"resources\\app.asar","alg":"SHA256","value":"<app.asar 头的哈希>"},
-  {"file":"resources\\webview.asar","alg":"SHA256","value":"<webview.asar 头的哈希>"}
-]
+{
+  "source": "Network",
+  "data": "<EvaluationResponse 的 JSON 字符串>",
+  "receivedAt": 1797397076782,
+  "stableID": "<当前用户的 customIDs.stableID>"
+}
 ```
 
-它校验的是 **ASAR 头的 SHA-256**，而不是整个 ASAR 文件。本构建的旧头哈希为：
+`data` 的 JSON 是一个最小的 Statsig EvaluationResponse：
 
-```text
-e679453be88893670bf5078b5b4c92e94739a465f546e9edfb20ec4ff85fc60c
+```json
+{
+  "has_updates": true,
+  "time": 1797397076782,
+  "feature_gates": {},
+  "dynamic_configs": {
+    "72216192": {
+      "name": "72216192",
+      "rule_id": "local-zh",
+      "value": { "enable_i18n": true, "locale_source": "IDE" },
+      "secondary_exposures": []
+    }
+  },
+  "layer_configs": {
+    "72216192": {
+      "name": "72216192",
+      "rule_id": "local-zh",
+      "group": "local-zh",
+      "value": { "enable_i18n": true, "locale_source": "IDE" },
+      "secondary_exposures": []
+    }
+  },
+  "param_stores": {},
+  "sdk_flags": {},
+  "exposures": {}
+}
 ```
 
-只要更新逐文件校验，就已经改动了头里的两个哈希字符串，于是计算出的头哈希变为：
+空 gates/layers 的行为与原版 `NoValues` 时一致（其他功能本来也取不到远程值）；唯一改变的是 `72216192` 这一层。`rule_id: "local-zh"` 是本工具写入值的识别标记，用于恢复时区分原本的真实缓存。
 
-```text
-b49e70281e8af3fa93675a23e961c5e976f8305199597cdf9f4a7431e3266169
-```
+SDK 还维护 `statsig.last_modified_time.evaluations`，记录各缓存键的写入时间用于淘汰。脚本优先调用原版自己的 `dataAdapter._writeToCache(key, envelope)` 保存，让它同步维护元数据；若该方法不存在，则退回写 localStorage 原始值，并在恢复时清理对应时间戳。
 
-如果只改 `webview.asar` 而不改 `ChatGPT.exe`，启动时 Electron 会直接中止。本机崩溃转储中实际记录到的报错是：
+## 3. 工具执行流程
 
-```text
-FATAL:third_party\electron\shell\common\asar\asar_util.cc:144
-Integrity check failed for asar archive
-(e679453be88893670bf5078b5b4c92e94739a465f546e9edfb20ec4ff85fc60c
- vs b49e70281e8af3fa93675a23e961c5e976f8305199597cdf9f4a7431e3266169)
-```
+`tools/enable-zh.mjs` 的工作方式：
 
-括号里正是“启动器里记录的旧头哈希 vs 修改后的实际头哈希”。如果反过来只改启动器里的清单，也会在头哈希不匹配时失败。因此脚本把两层元数据一起更新，并在写盘前完整重算、重读校验。
+1. 连接本机 `http://127.0.0.1:9225` 的 Chrome DevTools Protocol（原版由 `Invoke-CommandInDesktopPackage` 以打包上下文启动）。
+2. 找到 `window.__STATSIG__.instances` 中加载完成的原版 Statsig 客户端。
+3. 用客户端自己的 `dataAdapter._getCacheKey(inst._user)` 计算当前用户的缓存键，并确认 `statsig.stable_id.*` 中确实存在同一 `stableID`。
+4. 如果缓存槽里原先有非本工具写入的值，先把原始缓存和 `statsig.last_modified_time.evaluations` 备份到同源 localStorage 的 `__chatgpt_zh_cache_backup__.<cacheKey>`；如果原本为空，则备份记录为空值。
+5. 通过 `dataAdapter._writeToCache` 写入上面的最小评估，重读验证外层 `stableID` 与 `data` 后，重载页面。
+6. 轮询页面直到 `document.documentElement.lang` 为中文且侧栏/菜单关键控件出现中文（`文件`、`新聊天`、`插件`），同时 Statsig 层为 `enable_i18n=true` 且来源为 `Cache:Recognized`。
 
-> 因为修改了副本的 `ChatGPT.exe`，该副本的原始代码签名已与内容不匹配；这是本地未签名修改版，仅限本机自用，不要再分发修改后的二进制。
+再次运行 `apply` 不会覆盖已保存的原始备份，也不会重写已存在的合成条目（幂等）。
 
-## 4. 脚本做了什么检查
+`restore` 的逻辑：
 
-`tools/patch-chatgpt-zh.mjs` 只依赖 Node.js 内置模块，没有第三方依赖。`apply` 的顺序：
+- 有 `__chatgpt_zh_cache_backup__.<cacheKey>`：恢复原始缓存字符串与原始时间元数据，删除备份键；
+- 没有备份但缓存中的 `72216192` 是本工具合成的条目：删除缓存项及对应时间戳；
+- 都不是：报告“没有找到本工具写入的缓存”，不修改任何内容。
 
-1. 解析 `webview.asar` 的 ASAR 头和所有条目；
-2. 找出包含 `enable_i18n` 的 JS 条目，在其中要求**恰好一处** `let L=t,U=`，并要求上下文同时包含 `enable_i18n` 和 `locale_source`，排除语言选择列表等无关命中；
-3. 验证待改文件现有整文件与分块哈希均正确；
-4. 在 `ChatGPT.exe` 中查找 `resources\\webview.asar` 的清单条目并确认其记下的头哈希与当前归档头一致；
-5. 在**确认所有前提和备份之后**，才写一个字节 `t → 1`；
-6. 重算受影响文件的整文件哈希及其所在块的哈希，更新 ASAR 头，再把新头哈希写入副本 `ChatGPT.exe`；
-7. 最后用与 Electron 相同的算法再验证。找不到唯一模式、长度变化或任何校验不符都会抛错，不写文件。
+## 4. 本机验证记录
 
-`verify` 可独立检查上述状态；`restore` 从 `backup` 写回原始归档和启动器。`apply` 在已打补丁的归档上会拒绝重复运行，先 `restore` 再 `apply` 即可。
+- 操作前：界面英文，Statsig layer `72216192` 为 `NoValues`，`enable_i18n=false`。
+- `apply` 后自动重载：完整中文，`enable_i18n=true`，来源 `Cache:Recognized`。
+- 再次 `apply`：`already=true`，不重写，Backup 保持 `already-saved`。
+- `restore`：恢复原始缓存（原为空），重载后回到英文，来源 `NoValues`；`apply` 再次恢复中文。
+- 关闭带调试端口的进程，从普通入口启动两次：均为中文，9225 端口未监听，进程命令行无调试开关。
+- 检查安装目录：`webview.asar` 与 `ChatGPT.exe` 的 SHA-256 保持原始值，所有者/DACL 与操作前快照一致。原版二进制从未写入。
+- 验证版本：`OpenAI.Codex 26.1212.4238.0 x64`，Statsig SDK `4.2.0`，Electron `159.0.8154.59`。
 
-## 5. 本构建的参考哈希
+## 5. 为什么最终没有改安装包
 
-仅用于核对“是不是同一版安装包”；不同版本或不同商店构建的这些值会不同。
+早期思路是修改 `webview.asar` 里的 `enable_i18n` 门控并更新 Electron ASAR 完整性哈希。原版位于 `C:\Program Files\WindowsApps`，该位置即使取得所有权、添加完全控制、使用高完整性管理员令牌甚至 `SYSTEM` 令牌，本机仍由系统筛选器拒绝对安装文件的写入。强行继续需要停用安全软件/驱动，侵入性和风险都不划算。
 
-| 文件 | SHA-256 |
-| --- | --- |
-| 原 `webview.asar` | `e40eeadcdb710dd4539e6dba7d788191008dccb8251019291da2c30e8db407da` |
-| 补丁后 `webview.asar` | `ffac550c5dd1b95cb936b615e5b35de34017023000dbba75b27776c830aeaf0b` |
-| 原 `ChatGPT.exe`（副本的 `backup\ChatGPT.exe.orig`） | `c570339ed2962e0dcfbe51483433ec67b007b919c9490debb8ce2066e5d1571f` |
-| 补丁后 `ChatGPT.exe` | `9f2169196ef8293b37b5a2ac4d27e9ef696ca0d3224d58fa366ea488f04f784a` |
+写用户自己的 Statsig 缓存不改可执行代码、不需要提权，而且正常启动后持久生效，所以成为更短路径。
 
-## 6. 其他版本或补丁失败怎么办
+## 6. 局限与版本适配
 
-1. **先看上游是否已修复。** 如果更新后的官方版设置已经生效，直接使用官方版，不要打补丁。
-2. 先确认版本：`(Get-Item (Get-Process ChatGPT | Select-Object -First 1).Path).VersionInfo.ProductVersion` 不一定可靠；以 `AppxManifest.xml` 的 `<Identity Version="...">` 或应用“关于”页为准。本指南只验证过 `26.1212.4238.0`。
-3. 脚本没有写死偏移，而是按模式搜索。若新版本只是换了 bundle 文件名/哈希，但 `LocaleProvider` 的压缩结构和变量名仍是 `let L=t,U=`，`apply` 可能直接成功（仍请先备份并检查 verify 输出）。
-4. 若 `apply` 报“Expected exactly one LocaleProvider gate, found 0/多个”，说明新的前端 bundle 已改变。需要重新在 `webview.asar` 中搜索 `enable_i18n`：
-   - 忽略语言列表里 `get("enable_i18n", true)` 这类选择器代码；
-   - 找到控制 messages 加载的语言提供器（附近通常有 `locale_source`、`enable_i18n` 默认 `false`）；
-   - 更新脚本顶部的 `GATE_UNPATCHED` / `GATE_PATCHED` 常量为等长替换。脚本会动态计算偏移、整文件/分块哈希及启动器清单位置，不要求手改哈希。
-5. 不要沿用本文的绝对偏移或哈希，也不要绕过 `apply` 里的前置校验。如果新版本名变化导致模式不唯一，宁可失败也不要试错覆盖。
-
-更上游、长期的解决方式仍然是官方在 `LocaleProvider` 中对非空 `localeOverride` 直接加载内置语言包，而不依赖远程门控；本仓库只是针对当前版本的本地过渡修复。
+- 使用了未公开的内部接口：Statsig `instances`、`dataAdapter._getCacheKey`、`_writeToCache`、缓存 JSON 格式，以及原版 hooks 的导出。内部结构随版本变化就会失效；脚本会在写入前检查，若找不到所需对象会失败退出。
+- 仅针对当前版本 `72216192` 这个 layer。若未来版本修复为根据 `localeOverride` 直接加载，不要使用本方法；若只是更换 layer ID 或 SDK 缓存结构，需要重新用 DevTools 检查实际读取值与存储形式后再适配。
+- 缓存属于当前 Windows 用户的本地应用资料。退出登录并切换账号、清除应用数据、重装或应用更新后可能需要重新执行 `apply`。
+- 远程 Statsig 以后若成功返回真实评估并覆盖合成缓存，会回到官方下发的值；此时若是官方已开启中文，直接使用即可。
+- 临时 `--remote-debugging-port` 会使本机进程可控制该应用窗口，且 `--remote-allow-origins=*` 放宽了 DevTools 来源检查。脚本只访问回环地址；运行完请从菜单彻底退出调试启动的实例，不要在不受信任的多用户机器上使用。
