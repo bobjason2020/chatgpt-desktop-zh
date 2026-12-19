@@ -150,6 +150,7 @@ const applyExpression = `(() => {
     const layer = ev && ev.layer_configs && ev.layer_configs['${CACHE_LAYER}'];
     return !!(layer && layer.rule_id === 'local-zh' && layer.value && layer.value.enable_i18n === true);
   };
+  const existingEvaluation = before ? parseEvaluation(before) : null;
   const already = isSynthetic(before);
   let backup;
   if (localStorage.getItem(backupKey)) {
@@ -162,15 +163,21 @@ const applyExpression = `(() => {
   }
   const now = Date.now();
   const params = { enable_i18n: true, locale_source: 'IDE' };
+  const zhConfig = { name: '${CACHE_LAYER}', rule_id: 'local-zh', value: params, secondary_exposures: [] };
+  // Re-applying this tool must not erase other local feature gates (for example
+  // the Computer Use gates added by repair-computer-use-cache.mjs). Only merge
+  // when the existing cache is this tool's own synthetic cache.
+  const previous = already && existingEvaluation ? existingEvaluation : {};
   const evaluation = {
+    ...previous,
     has_updates: true,
     time: now,
-    feature_gates: {},
-    dynamic_configs: { '${CACHE_LAYER}': { name: '${CACHE_LAYER}', rule_id: 'local-zh', value: params, secondary_exposures: [] } },
-    layer_configs: { '${CACHE_LAYER}': { name: '${CACHE_LAYER}', rule_id: 'local-zh', group: 'local-zh', value: params, secondary_exposures: [] } },
-    param_stores: {},
-    sdk_flags: {},
-    exposures: {}
+    feature_gates: previous.feature_gates || {},
+    dynamic_configs: { ...(previous.dynamic_configs || {}), '${CACHE_LAYER}': zhConfig },
+    layer_configs: { ...(previous.layer_configs || {}), '${CACHE_LAYER}': { ...zhConfig, group: 'local-zh' } },
+    param_stores: previous.param_stores || {},
+    sdk_flags: previous.sdk_flags || {},
+    exposures: previous.exposures || {}
   };
   const envelope = { source: 'Network', data: JSON.stringify(evaluation), receivedAt: now, stableID };
   try { da._writeToCache(cacheKey, envelope); } catch (error) {

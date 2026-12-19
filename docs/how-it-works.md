@@ -1,6 +1,8 @@
 # 技术原理、验证与限制
 
-本文记录 `OpenAI.Codex 26.1212.4238.0`（x64，Microsoft Store 版 ChatGPT 桌面端）上实际验证成功的方法。它只写当前用户下的原版渲染进程 localStorage，不修改安装包。
+本文记录最初的 CDP 汉化方法：它在 `OpenAI.Codex 26.1212.4238.0`（x64，Microsoft Store 版 ChatGPT 桌面端）上实际验证成功，只写当前用户下的原版渲染进程 localStorage，不修改安装包。
+
+> **更新（2026-12-19）**：现在推荐使用免调试端口的离线统一管理器 [`tools/codex-local-features.mjs`](../tools/codex-local-features.mjs)，可在同一份缓存上独立选择 `--zh` 与 `--computer-use`，并保留原始基线、精确恢复。本文的 Statsig 原理和旧 CDP 工具 `enable-zh.mjs` 继续保留兼容；Computer Use 门控与 GitHub 对照见 [Computer Use 修复记录](computer-use-fix.md)。
 
 ## 1. 三个关键事实
 
@@ -112,7 +114,7 @@ SDK 还维护 `statsig.last_modified_time.evaluations`，记录各缓存键的�
 5. 通过 `dataAdapter._writeToCache` 写入上面的最小评估，重读验证外层 `stableID` 与 `data` 后，重载页面。
 6. 轮询页面直到 `document.documentElement.lang` 为中文且侧栏/菜单关键控件出现中文（`文件`、`新聊天`、`插件`），同时 Statsig 层为 `enable_i18n=true` 且来源为 `Cache:Recognized`。
 
-再次运行 `apply` 不会覆盖已保存的原始备份，也不会重写已存在的合成条目（幂等）。
+再次运行 `apply` 不会覆盖已保存的原始备份，并会保留已有合成缓存里的其他 `feature_gates` / `dynamic_configs` / `layer_configs`（例如统一管理器或 [`repair-computer-use-cache.mjs`](../tools/repair-computer-use-cache.mjs) 补入的 Computer Use 门控），只确保中文语言层存在。旧 CDP 工具的 `restore` 仍以整条原始缓存为单位恢复，因此管理可选功能时应优先用统一管理器的 `remove` / `restore`。
 
 `restore` 的逻辑：
 
