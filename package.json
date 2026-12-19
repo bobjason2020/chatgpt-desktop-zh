@@ -1,8 +1,8 @@
 {
   "name": "codex-windows-local-features",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "Optional local Simplified Chinese UI and Windows Computer Use enhancements for the original Codex/ChatGPT Store app.",
+  "description": "Optional local enhancements for the original Codex/ChatGPT desktop app on Windows: Simplified Chinese UI, native Computer Use, and the SSH/Remote connections switch.",
   "license": "MIT",
   "engines": {
     "node": ">=22"

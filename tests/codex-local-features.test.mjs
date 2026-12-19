@@ -9,7 +9,8 @@ import os from 'node:os';
 
 import {
   CACHE, FEATURES, buildEvaluation, isCuEffectivelyEnabled, isCuOverride,
-  isZhEffectivelyEnabled, isZhOverride, parseCli,
+  isZhEffectivelyEnabled, isZhOverride, parseCli, parseRemoteConnectionsConfig,
+  setRemoteConnectionsConfig,
 } from '../tools/codex-local-features.mjs';
 
 const require = createRequire(import.meta.url);
@@ -51,8 +52,16 @@ async function readDb(dir) {
   await db.close();
   return result;
 }
+function configFileFor(dir) {
+  return path.join(path.dirname(dir), path.basename(dir) + '-config.toml');
+}
+function writeConfig(dir, text) {
+  const file = configFileFor(dir);
+  fs.writeFileSync(file, text, 'utf8');
+  return file;
+}
 function runCli(command, dir, args = [], entry = cli) {
-  const result = spawnSync(process.execPath, [entry, command, '--db', dir, '--no-env', '--backup-dir', path.join(dir, '..', path.basename(dir) + '-snapshot-' + Math.random().toString(36).slice(2, 8)), ...args], { encoding: 'utf8' });
+  const result = spawnSync(process.execPath, [entry, command, '--db', dir, '--config', configFileFor(dir), '--no-env', '--backup-dir', path.join(dir, '..', path.basename(dir) + '-snapshot-' + Math.random().toString(36).slice(2, 8)), ...args], { encoding: 'utf8' });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 function assertOk(result) {
@@ -90,14 +99,53 @@ test('pure state builder keeps original data and applies overrides independently
   assert.equal(isZhEffectivelyEnabled(both), true);
   assert.equal(isCuEffectivelyEnabled(both), true);
   assert.equal(original.layer_configs[CACHE.I18N_LAYER], undefined, 'must not mutate original');
+
+  // remote-connections lives in config.toml, never in the Statsig evaluation.
+  const rcOnly = buildEvaluation(original, new Set([FEATURES.REMOTE_CONNECTIONS]), 13);
+  assert.equal(isZhEffectivelyEnabled(rcOnly), false);
+  assert.equal(isCuEffectivelyEnabled(rcOnly), false);
+  assert.deepEqual(rcOnly.feature_gates, original.feature_gates);
+  assert.deepEqual(rcOnly.dynamic_configs, original.dynamic_configs);
+  assert.deepEqual(rcOnly.layer_configs, original.layer_configs);
 });
 
 test('CLI arguments are explicit and reject unknown switches', () => {
-  const parsed = parseCli(['apply', '--zh', '--computer-use', '--no-env']);
+  const parsed = parseCli(['apply', '--zh', '--computer-use', '--remote-connections', '--no-env', '--config', 'custom.toml']);
   assert.equal(parsed.command, 'apply');
-  assert.deepEqual([...parsed.features].sort(), [FEATURES.COMPUTER_USE, FEATURES.ZH].sort());
+  assert.deepEqual([...parsed.features].sort(), [FEATURES.COMPUTER_USE, FEATURES.REMOTE_CONNECTIONS, FEATURES.ZH].sort());
   assert.equal(parsed.manageEnv, false);
+  assert.equal(parsed.configPath, 'custom.toml');
   assert.throws(() => parseCli(['apply', '--everything']), /未知参数/);
+});
+
+test('remote_connections config editor only touches its own boolean', () => {
+  assert.equal(setRemoteConnectionsConfig('', true), '[features]\nremote_connections = true\n');
+
+  const base = 'model = "x"\n\n[features]\ncomputer_use = true\n\n[other]\nremote_connections = false # unrelated\n';
+  const added = setRemoteConnectionsConfig(base, true);
+  assert.equal(added, 'model = "x"\n\n[features]\ncomputer_use = true\nremote_connections = true\n\n[other]\nremote_connections = false # unrelated\n');
+  assert.deepEqual(parseRemoteConnectionsConfig(added), { exists: true, value: true, kind: 'features-table', hasInlineFeatures: false });
+  assert.equal(setRemoteConnectionsConfig(added, true), added, 'setting true twice is a no-op');
+  assert.equal(setRemoteConnectionsConfig(added, null), base, 'deleting the added key restores original text');
+
+  const withFalse = '[features]\nremote_connections = false # keep me\n';
+  assert.equal(setRemoteConnectionsConfig(withFalse, true), '[features]\nremote_connections = true # keep me\n');
+  assert.equal(parseRemoteConnectionsConfig(withFalse).value, false);
+  assert.equal(parseRemoteConnectionsConfig('[other]\nremote_connections = false\n').exists, false, 'keys in other tables are ignored');
+
+  const crlf = 'model = "x"\r\n[features]\r\ncomputer_use = true\r\n';
+  const crlfAdded = setRemoteConnectionsConfig(crlf, true);
+  assert.equal(crlfAdded, 'model = "x"\r\n[features]\r\ncomputer_use = true\r\nremote_connections = true\r\n');
+  assert.equal(parseRemoteConnectionsConfig(crlfAdded).value, true);
+  assert.equal(setRemoteConnectionsConfig(crlfAdded, null), crlf);
+
+  const dotted = 'features.remote_connections = false # c\n[other]\na = 1\n';
+  assert.equal(parseRemoteConnectionsConfig(dotted).value, false);
+  assert.equal(setRemoteConnectionsConfig(dotted, true), 'features.remote_connections = true # c\n[other]\na = 1\n');
+
+  assert.throws(() => setRemoteConnectionsConfig('features = { computer_use = true }\n', true), /内联表/);
+  assert.throws(() => parseRemoteConnectionsConfig('[features]\nremote_connections = "yes"\n'), /布尔/);
+  assert.throws(() => parseRemoteConnectionsConfig('[features]\nremote_connections = true\nremote_connections = false\n'), /出现多次/);
 });
 
 test('official baseline: both enhancements are independently reversible and restore is exact', async t => {
@@ -240,4 +288,135 @@ test('legacy offline Chinese cache can add/remove Computer Use, including a Comp
   values = await readDb(dir);
   assert.equal(values.has(evalKey.toString('latin1')), false);
   assert.match(runCli('remove', dir, ['--zh']).stdout, /无需修改/);
+  assert.equal(fs.existsSync(configFileFor(dir)), false, 'zh/computer-use commands must never create or edit config.toml');
+});
+
+async function writeMinimalDb(dir) {
+  const originalEvaluation = {
+    has_updates: true, time: 333,
+    feature_gates: { 'server-gate': { name: 'server-gate', value: true, rule_id: 'server-rule' } },
+    dynamic_configs: {}, layer_configs: {}, param_stores: {}, sdk_flags: {}, exposures: {},
+  };
+  const originalEnvelope = { source: 'Network', data: JSON.stringify(originalEvaluation), receivedAt: 333, stableID: 'stable-test' };
+  const originalMeta = { [evalName]: 333 };
+  await writeDb(dir, [
+    [key('statsig.stable_id.1'), encode('stable-test')],
+    [evalKey, encode(originalEnvelope)],
+    [metaKey, encode(originalMeta)],
+  ]);
+  return { originalEnvelope, originalMeta, originalEvaluation };
+}
+
+test('remote-connections is opt-in, edits only config.toml and restores its original value', async t => {
+  const dir = path.join(tempDir(t), 'leveldb');
+  const originalConfig = 'model = "test"\n\n[features]\ncomputer_use = true\n\n[desktop]\nlocaleOverride = "zh-CN"\n';
+  const configPath = writeConfig(dir, originalConfig);
+  const { originalEvaluation, originalMeta } = await writeMinimalDb(dir);
+
+  let status = JSON.parse(runCli('status', dir).stdout);
+  assert.equal(status.effective.remoteConnections.enabled, false);
+  assert.equal(status.effective.remoteConnections.source, 'none');
+  assert.equal(status.codexConfig.path, configPath);
+  assert.deepEqual(status.codexConfig.remoteConnections, { present: false, value: null });
+
+  // Other features never touch config.toml, and remote-connections stays optional.
+  assertOk(runCli('apply', dir, ['--zh']));
+  assert.equal(fs.readFileSync(configPath, 'utf8'), originalConfig);
+  status = JSON.parse(runCli('status', dir).stdout);
+  assert.equal(status.effective.remoteConnections.enabled, false);
+  assert.deepEqual(status.locallyManaged, ['汉化']);
+
+  // Enabling remote connections only changes config.toml, not the Statsig cache.
+  const beforeEval = (await readDb(dir)).get(evalKey.toString('latin1'));
+  const out = runCli('apply', dir, ['--remote-connections']);
+  assertOk(out);
+  assert.match(out.stdout, /已启用：汉化、SSH 远程连接/);
+  assert.ok(beforeEval.equals((await readDb(dir)).get(evalKey.toString('latin1'))), 'config-only apply must not rewrite Statsig cache');
+  const cfg = fs.readFileSync(configPath, 'utf8');
+  assert.equal(cfg, 'model = "test"\n\n[features]\ncomputer_use = true\nremote_connections = true\n\n[desktop]\nlocaleOverride = "zh-CN"\n');
+  const snapshotDir = out.stdout.match(/文件级快照：(.+)/)[1].trim();
+  assert.equal(fs.readFileSync(path.join(snapshotDir, 'config.toml'), 'utf8'), originalConfig, 'snapshot includes config.toml');
+
+  status = JSON.parse(runCli('status', dir).stdout);
+  assert.deepEqual(status.locallyManaged, ['汉化', 'SSH 远程连接']);
+  assert.equal(status.effective.remoteConnections.enabled, true);
+  assert.equal(status.effective.remoteConnections.source, 'local-override');
+  assert.equal(status.effective.zh.enabled, true);
+
+  // Repeating the same apply is byte-for-byte idempotent for both stores.
+  assert.match(runCli('apply', dir, ['--zh', '--remote-connections']).stdout, /无需修改/);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), cfg);
+  assert.ok(beforeEval.equals((await readDb(dir)).get(evalKey.toString('latin1'))));
+
+  // Removing zh keeps remote connections; removing remote connections restores the original file.
+  assertOk(runCli('remove', dir, ['--zh']));
+  assert.equal(parseRemoteConnectionsConfig(fs.readFileSync(configPath, 'utf8')).value, true);
+  status = JSON.parse(runCli('status', dir).stdout);
+  assert.deepEqual(status.locallyManaged, ['SSH 远程连接']);
+  assert.equal(status.effective.zh.enabled, false);
+
+  assertOk(runCli('remove', dir, ['--remote-connections']));
+  assert.equal(fs.readFileSync(configPath, 'utf8'), originalConfig);
+  status = JSON.parse(runCli('status', dir).stdout);
+  assert.equal(status.effective.remoteConnections.enabled, false);
+  assert.deepEqual(status.locallyManaged, []);
+  assert.match(runCli('remove', dir, ['--remote-connections']).stdout, /无需修改/);
+
+  // Full restore returns both the Statsig cache and config.toml to the baseline.
+  assertOk(runCli('apply', dir, ['--zh', '--remote-connections']));
+  assert.match(runCli('restore', dir).stdout, /已恢复首次修改前/);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), originalConfig);
+  const values = await readDb(dir);
+  const restoredEnvelope = decode(values.get(evalKey.toString('latin1')));
+  assert.deepEqual(JSON.parse(restoredEnvelope.data), originalEvaluation);
+  assert.deepEqual(decode(values.get(metaKey.toString('latin1'))), originalMeta);
+  status = JSON.parse(runCli('status', dir).stdout);
+  assert.deepEqual(status.locallyManaged, []);
+  assert.equal(status.effective.remoteConnections.enabled, false);
+
+  // A remote-connections-only session is also fully reversible.
+  assertOk(runCli('apply', dir, ['--remote-connections']));
+  assert.equal(parseRemoteConnectionsConfig(fs.readFileSync(configPath, 'utf8')).value, true);
+  assert.match(runCli('restore', dir).stdout, /已恢复首次修改前/);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), originalConfig);
+});
+
+test('remote_connections respects a pre-existing original value', async t => {
+  // Original true: apply is a no-op, remove/restore must not disable the user's own setting.
+  const dirTrue = path.join(tempDir(t), 'leveldb');
+  const configTrue = '[features]\nremote_connections = true\ncomputer_use = true\n';
+  const pathTrue = writeConfig(dirTrue, configTrue);
+  await writeMinimalDb(dirTrue);
+  let status = JSON.parse(runCli('status', dirTrue).stdout);
+  assert.equal(status.effective.remoteConnections.enabled, true);
+  assert.equal(status.effective.remoteConnections.source, 'config');
+  assert.deepEqual(status.locallyManaged, []);
+  assert.match(runCli('apply', dirTrue, ['--remote-connections']).stdout, /已就绪：SSH 远程连接，无需修改/);
+  assert.equal(fs.readFileSync(pathTrue, 'utf8'), configTrue);
+  status = JSON.parse(runCli('status', dirTrue).stdout);
+  assert.equal(status.effective.remoteConnections.source, 'config');
+  assert.deepEqual(status.locallyManaged, []);
+  assertOk(runCli('remove', dirTrue, ['--remote-connections']));
+  assert.equal(fs.readFileSync(pathTrue, 'utf8'), configTrue);
+  assertOk(runCli('restore', dirTrue));
+  assert.equal(fs.readFileSync(pathTrue, 'utf8'), configTrue);
+
+  // Original explicit false: apply sets true, remove/restore puts false back and preserves the comment.
+  const dirFalse = path.join(tempDir(t), 'leveldb');
+  const configFalse = '[features]\nremote_connections = false # user set\ncomputer_use = true\n';
+  const pathFalse = writeConfig(dirFalse, configFalse);
+  await writeMinimalDb(dirFalse);
+  status = JSON.parse(runCli('status', dirFalse).stdout);
+  assert.equal(status.effective.remoteConnections.enabled, false);
+  assert.deepEqual(status.locallyManaged, []);
+  assertOk(runCli('apply', dirFalse, ['--remote-connections']));
+  assert.equal(fs.readFileSync(pathFalse, 'utf8'), '[features]\nremote_connections = true # user set\ncomputer_use = true\n');
+  status = JSON.parse(runCli('status', dirFalse).stdout);
+  assert.equal(status.effective.remoteConnections.enabled, true);
+  assert.equal(status.effective.remoteConnections.source, 'local-override');
+  assert.deepEqual(status.locallyManaged, ['SSH 远程连接']);
+  assertOk(runCli('remove', dirFalse, ['--remote-connections']));
+  assert.equal(fs.readFileSync(pathFalse, 'utf8'), configFalse);
+  assertOk(runCli('restore', dirFalse));
+  assert.equal(fs.readFileSync(pathFalse, 'utf8'), configFalse);
 });

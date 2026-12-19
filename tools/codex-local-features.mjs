@@ -4,13 +4,17 @@
 // renderer localStorage cache; installed binaries are never modified.
 //
 // Features:
-//   --zh             bundled Simplified Chinese UI (offline Statsig layer)
-//   --computer-use   native Windows Computer Use gates + user environment flag
+//   --zh                  bundled Simplified Chinese UI (offline Statsig layer)
+//   --computer-use        native Windows Computer Use gates + user environment flag
+//   --remote-connections  desktop SSH/Remote connections switch in config.toml
+//                         ([features].remote_connections = true)
 //
 // IMPORTANT: completely quit Codex before changing features. Chromium's
-// LocalStorage LevelDB is single-writer.
+// LocalStorage LevelDB is single-writer and config.toml should not be edited
+// while the app is running.
 //
-// Tested with OpenAI.Codex 26.1215.4371.0 x64. See README.md.
+// Tested with OpenAI.Codex 26.1215.4371.0 x64 (Statsig features) and
+// 26.1215.5372.0 x64 (remote_connections switch). See README.md.
 
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
@@ -22,6 +26,12 @@ import os from 'node:os';
 export const FEATURES = Object.freeze({
   ZH: 'zh',
   COMPUTER_USE: 'computer-use',
+  REMOTE_CONNECTIONS: 'remote-connections',
+});
+
+export const CONFIG = Object.freeze({
+  REMOTE_TABLE: 'features',
+  REMOTE_KEY: 'remote_connections',
 });
 
 export const CACHE = Object.freeze({
@@ -45,28 +55,40 @@ export function defaultDatabasePath(home = os.homedir(), localAppData = process.
   );
 }
 
+export function defaultConfigPath(home = os.homedir(), codexHome = process.env.CODEX_HOME) {
+  return path.join(codexHome || path.join(home, '.codex'), 'config.toml');
+}
+
 const HELP = `Codex 桌面端可选本地增强（Windows）
 
 用法：
   node tools/codex-local-features.mjs status
   node tools/codex-local-features.mjs apply  --zh
   node tools/codex-local-features.mjs apply  --computer-use
-  node tools/codex-local-features.mjs apply  --zh --computer-use
+  node tools/codex-local-features.mjs apply  --remote-connections
+  node tools/codex-local-features.mjs apply  --zh --computer-use --remote-connections
   node tools/codex-local-features.mjs remove --zh
   node tools/codex-local-features.mjs remove --computer-use
+  node tools/codex-local-features.mjs remove --remote-connections
   node tools/codex-local-features.mjs restore
 
 说明：
-  apply   启用指定功能；不关闭其他已启用的本地功能。可同时给两个开关。
-  remove  只关闭指定功能；另一项保持原状。
-  restore 关闭两项本地增强，并恢复首次修改前的原始评估缓存和用户环境变量。
+  apply   启用指定功能；不关闭其他已启用的本地功能。可同时给多个开关。
+  remove  只关闭指定功能；其他项保持原状。--remote-connections 会恢复该配置项在首次由本工具接管前的值。
+  restore 关闭全部本地增强，并恢复首次修改前的原始评估缓存、用户环境变量与 remote_connections 配置。
   status  查看本地覆盖、原始备份及有效状态（也需要先退出 Codex）。
 
-运行前必须从托盘/任务栏完全退出 Codex。脚本只改当前用户的 Codex 应用缓存，
+功能：
+  --zh                  原版内置简体中文界面（Statsig 缓存）
+  --computer-use        Windows 原生 Computer Use 门控及用户环境变量
+  --remote-connections  config.toml 中的 [features].remote_connections = true（SSH / Remote 连接开关）
+
+运行前必须从托盘/任务栏完全退出 Codex。脚本只改当前用户的 Codex 应用缓存与配置，
 不修改 WindowsApps 中的任何文件，也不需要管理员权限。
 
 高级选项：
   --db <leveldb目录>       指定渲染进程 Local Storage 的 LevelDB 目录
+  --config <config.toml>   指定 Codex 配置文件（默认 %USERPROFILE%\\.codex\\config.toml）
   --level-module <目录>    指定 classic-level 模块的位置
   --backup-dir <目录>      指定本次文件级快照的位置
   --cache-key <名称>       有多个 Statsig 评估缓存时明确选择
@@ -80,11 +102,12 @@ export function parseCli(argv) {
     const arg = rest[i];
     if (arg === '--zh') opts.features.add(FEATURES.ZH);
     else if (arg === '--computer-use') opts.features.add(FEATURES.COMPUTER_USE);
+    else if (arg === '--remote-connections') opts.features.add(FEATURES.REMOTE_CONNECTIONS);
     else if (arg === '--no-env') opts.manageEnv = false;
-    else if (['--db', '--level-module', '--backup-dir', '--cache-key'].includes(arg)) {
+    else if (['--db', '--level-module', '--backup-dir', '--cache-key', '--config'].includes(arg)) {
       const value = rest[++i];
       if (!value || value.startsWith('--')) throw new Error(`${arg} 需要一个值`);
-      const key = { '--db': 'dbPath', '--level-module': 'levelModule', '--backup-dir': 'backupDir', '--cache-key': 'cacheKey' }[arg];
+      const key = { '--db': 'dbPath', '--level-module': 'levelModule', '--backup-dir': 'backupDir', '--cache-key': 'cacheKey', '--config': 'configPath' }[arg];
       opts[key] = value;
     } else if (arg === '--help' || arg === '-h') opts.command = 'help';
     else throw new Error(`未知参数：${arg}`);
@@ -217,7 +240,7 @@ function findLevelModule(explicit) {
   return found;
 }
 
-function takeRawSnapshot(dbPath, backupRoot) {
+function takeRawSnapshot(dbPath, backupRoot, configPath) {
   let backupDir = backupRoot;
   for (let suffix = 2; fs.existsSync(backupDir) && fs.readdirSync(backupDir).length > 0; suffix++) backupDir = `${backupRoot}-${suffix}`;
   fs.mkdirSync(backupDir, { recursive: true });
@@ -233,7 +256,12 @@ function takeRawSnapshot(dbPath, backupRoot) {
       if (error.code !== 'ENOENT') throw error;
     }
   }
-  return { backupDir, copied };
+  let configCopied = false;
+  if (configPath && fs.existsSync(configPath)) {
+    fs.copyFileSync(configPath, path.join(backupDir, 'config.toml'));
+    configCopied = true;
+  }
+  return { backupDir, copied, configCopied };
 }
 
 function selectEvaluation(entries, requestedKey) {
@@ -275,16 +303,167 @@ function readStableId(entries) {
   return undefined;
 }
 
-function featureLabels(set) {
-  return [...set].map(x => x === FEATURES.ZH ? '汉化' : 'Computer Use');
+// ---- Codex config.toml: [features].remote_connections -----------------------
+// The desktop renderer reads config.features.remote_connections as the master
+// switch for SSH/Remote connections. The bundled CLI does not know this
+// desktop-only key and prints an "unknown feature" warning, but the desktop
+// app still honours it. Edit only this one boolean and preserve the rest of the
+// user's file byte-for-byte where possible.
+function stripLineEnding(line) {
+  return line.endsWith('\r') ? line.slice(0, -1) : line;
 }
-function describeState(evaluation) {
-  if (!evaluation) return { zh: { enabled: false, source: 'none' }, computerUse: { enabled: false, source: 'none' } };
+function unquoteTomlKeyPart(part) {
+  const p = part.trim();
+  if ((p.startsWith('"') && p.endsWith('"')) || (p.startsWith("'") && p.endsWith("'"))) return p.slice(1, -1);
+  return p;
+}
+function normalizeTomlKeyPath(key) {
+  const parts = [];
+  let cur = '';
+  let quote = null;
+  for (const ch of key) {
+    if (quote) { cur += ch; if (ch === quote) quote = null; }
+    else if (ch === '"' || ch === "'") { quote = ch; cur += ch; }
+    else if (ch === '.') { parts.push(cur); cur = ''; }
+    else cur += ch;
+  }
+  parts.push(cur);
+  return parts.map(unquoteTomlKeyPart).join('.');
+}
+function findUnquotedEquals(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) { if (ch === quote) quote = null; }
+    else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '#') return -1;
+    else if (ch === '=') return i;
+  }
+  return -1;
+}
+function parseTomlTableHeader(line) {
+  const t = stripLineEnding(line).trim();
+  let m = t.match(/^\[\[\s*([^\[\]]+?)\s*\]\]\s*(?:#.*)?$/);
+  if (m) return { array: true, name: normalizeTomlKeyPath(m[1]) };
+  m = t.match(/^\[([^\[\]]+)\]\s*(?:#.*)?$/);
+  if (m) return { array: false, name: normalizeTomlKeyPath(m[1]) };
+  return null;
+}
+function analyzeRemoteConfig(raw) {
+  const text = raw ?? '';
+  const lines = text.split('\n');
+  let table = null; // null = root table
+  let hit = null;
+  let featuresHeader = -1;
+  let featuresCount = 0;
+  let hasInlineFeatures = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = stripLineEnding(lines[i]);
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const header = parseTomlTableHeader(line);
+    if (header) {
+      if (header.array) table = '[[' + header.name + ']]';
+      else {
+        if (header.name === CONFIG.REMOTE_TABLE) {
+          featuresCount++;
+          if (featuresHeader < 0) featuresHeader = i;
+        }
+        table = header.name;
+      }
+      continue;
+    }
+    if (table && table.startsWith('[[')) continue;
+    const eq = findUnquotedEquals(line);
+    if (eq < 0) continue;
+    const key = normalizeTomlKeyPath(line.slice(0, eq));
+    const val = line.slice(eq + 1).trim();
+    let kind = null;
+    if (table === CONFIG.REMOTE_TABLE && key === CONFIG.REMOTE_KEY) kind = 'features-table';
+    else if (table === null && key === CONFIG.REMOTE_TABLE + '.' + CONFIG.REMOTE_KEY) kind = 'dotted-root';
+    else if (table === null && key === CONFIG.REMOTE_TABLE && val.startsWith('{')) hasInlineFeatures = true;
+    if (!kind) continue;
+    const vm = val.match(/^(true|false)\b\s*(?:#.*)?$/);
+    if (!vm) throw new Error(`配置项 ${key} 的值不是布尔 true/false，无法安全自动编辑`);
+    if (hit) throw new Error('配置项 remote_connections 出现多次，无法安全自动编辑');
+    hit = { line: i, kind, value: vm[1] === 'true' };
+  }
+  if (featuresCount > 1) throw new Error('[features] 表在配置文件中重复，无法安全自动编辑');
+  return { hit, featuresHeader, hasInlineFeatures };
+}
+
+/** Read [features].remote_connections from config.toml text without modifying it. */
+export function parseRemoteConnectionsConfig(raw) {
+  const { hit, hasInlineFeatures } = analyzeRemoteConfig(raw);
+  return hit
+    ? { exists: true, value: hit.value, kind: hit.kind, hasInlineFeatures }
+    : { exists: false, value: null, kind: null, hasInlineFeatures };
+}
+
+/**
+ * Return config.toml text with [features].remote_connections set to `value`.
+ * Pass null to delete the key (used when the original file did not have it).
+ */
+export function setRemoteConnectionsConfig(raw, value) {
+  const text = raw ?? '';
+  const analysis = analyzeRemoteConfig(text);
+  const { hit } = analysis;
+  const lines = text.split('\n');
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const literal = value === true ? 'true' : 'false';
+  if (hit) {
+    if (value === null) {
+      lines.splice(hit.line, 1);
+      return lines.join('\n');
+    }
+    const original = lines[hit.line];
+    const noCr = stripLineEnding(original);
+    const cr = original.endsWith('\r') ? '\r' : '';
+    const replaced = noCr.replace(
+      /^(\s*(?:"[^"]*"|'[^']*'|[^=])+=\s*)(true|false)(\s*(?:#.*)?)$/,
+      (match, before, oldValue, after) => before + literal + after,
+    );
+    if (replaced === noCr && !new RegExp(`=\\s*${literal}(\\s*(?:#.*)?)$`).test(noCr)) {
+      throw new Error('无法更新 remote_connections 的值');
+    }
+    lines[hit.line] = replaced + cr;
+    return lines.join('\n');
+  }
+  if (value === null) return text;
+  if (analysis.hasInlineFeatures) throw new Error('配置使用了内联表 features = { ... }，请改为 [features] 表后再试');
+  if (analysis.featuresHeader >= 0) {
+    let j = analysis.featuresHeader + 1;
+    while (j < lines.length && !parseTomlTableHeader(lines[j])) j++;
+    let insertPos = j;
+    while (insertPos > analysis.featuresHeader + 1 && stripLineEnding(lines[insertPos - 1]).trim() === '') insertPos--;
+    lines.splice(insertPos, 0, `${CONFIG.REMOTE_KEY} = ${literal}${eol === '\r\n' ? '\r' : ''}`);
+    return lines.join('\n');
+  }
+  let out = text;
+  if (out.length && !out.endsWith('\n')) out += eol;
+  if (out.length && !out.endsWith(eol + eol)) out += eol;
+  out += `[${CONFIG.REMOTE_TABLE}]${eol}${CONFIG.REMOTE_KEY} = ${literal}${eol}`;
+  return out;
+}
+
+function featureLabels(set) {
+  const labels = { [FEATURES.ZH]: '汉化', [FEATURES.COMPUTER_USE]: 'Computer Use', [FEATURES.REMOTE_CONNECTIONS]: 'SSH 远程连接' };
+  return [...set].map(x => labels[x] || x);
+}
+function describeState(evaluation, remoteConnections = { enabled: false, source: 'none' }) {
+  if (!evaluation) {
+    return {
+      zh: { enabled: false, source: 'none' },
+      computerUse: { enabled: false, source: 'none' },
+      remoteConnections,
+    };
+  }
   const zhEnabled = isZhEffectivelyEnabled(evaluation);
   const cuEnabled = isCuEffectivelyEnabled(evaluation);
   return {
     zh: { enabled: zhEnabled, source: isZhOverride(evaluation) ? 'local-override' : zhEnabled ? 'original-cache' : 'none' },
     computerUse: { enabled: cuEnabled, source: isCuOverride(evaluation) ? 'local-override' : cuEnabled ? 'original-cache' : 'none' },
+    remoteConnections,
   };
 }
 
@@ -293,11 +472,13 @@ export async function run(argv, io = console) {
   try { opts = parseCli(argv); } catch (error) { io.error(error.message + '\n'); io.error(HELP); return 2; }
   if (opts.command === 'help' || ['--help', '-h'].includes(opts.command)) { io.log(HELP); return 0; }
   if (!['status', 'apply', 'remove', 'restore'].includes(opts.command)) { io.error(`未知命令：${opts.command}\n`); io.error(HELP); return 2; }
-  if (opts.command === 'apply' && opts.features.size === 0) { io.error('apply 至少指定 --zh 或 --computer-use。\n'); return 2; }
-  if (opts.command === 'remove' && opts.features.size === 0) { io.error('remove 至少指定 --zh 或 --computer-use。\n'); return 2; }
+  const switchHint = '--zh、--computer-use 或 --remote-connections';
+  if (opts.command === 'apply' && opts.features.size === 0) { io.error(`apply 至少指定 ${switchHint}。\n`); return 2; }
+  if (opts.command === 'remove' && opts.features.size === 0) { io.error(`remove 至少指定 ${switchHint}。\n`); return 2; }
   if (opts.command === 'restore' && opts.features.size > 0) { io.error('restore 不接受功能开关；直接运行 restore 即可。\n'); return 2; }
 
   const dbPath = path.resolve(opts.dbPath || defaultDatabasePath());
+  const configPath = path.resolve(opts.configPath || defaultConfigPath());
   if (!fs.existsSync(dbPath)) {
     io.error(`找不到 Codex 的渲染进程缓存目录：${dbPath}\n请先正常启动一次原版 Codex，让它生成 Local Storage 缓存，再完全退出后运行。`);
     return 2;
@@ -317,7 +498,7 @@ export async function run(argv, io = console) {
   // Take a file-level safety snapshot before opening a writable LevelDB (it may compact files on open).
   let rawSnapshot = null;
   if (opts.command !== 'status') {
-    try { rawSnapshot = takeRawSnapshot(dbPath, backupRoot); } catch (error) { io.error(`无法创建备份快照：${error.message}`); return 1; }
+    try { rawSnapshot = takeRawSnapshot(dbPath, backupRoot, configPath); } catch (error) { io.error(`无法创建备份快照：${error.message}`); return 1; }
   }
 
   let db;
@@ -392,11 +573,40 @@ export async function run(argv, io = console) {
       baselineEnvelope = JSON.parse(baselineRaw);
       baselineEvaluation = parseEvaluation(baselineEnvelope);
     }
+
+    // Read the user's Codex config for the desktop-only remote_connections switch.
+    let configRaw = null;
+    let configExists = false;
+    try {
+      if (fs.existsSync(configPath)) {
+        configRaw = fs.readFileSync(configPath, 'utf8');
+        configExists = true;
+      }
+    } catch (error) { io.error(`无法读取 Codex 配置 ${configPath}：${error.message}`); return 1; }
+    let currentRc;
+    try { currentRc = parseRemoteConnectionsConfig(configRaw ?? ''); }
+    catch (error) { io.error(`无法解析 Codex 配置 ${configPath}：${error.message}`); return 1; }
+
     const currentEvaluation = current?.evaluation || null;
     const managed = new Set();
     if (isZhOverride(currentEvaluation)) managed.add(FEATURES.ZH);
     if (isCuOverride(currentEvaluation)) managed.add(FEATURES.COMPUTER_USE);
-    const state = describeState(currentEvaluation);
+    const managedEval = new Set(managed);
+    const savedRc = savedBackup?.config?.remoteConnections;
+    const rcBaseline = savedRc && typeof savedRc === 'object' && typeof savedRc.existed === 'boolean'
+      ? { existed: savedRc.existed, value: savedRc.existed ? savedRc.value === true : null }
+      : null;
+    const rcEnabled = currentRc.exists && currentRc.value === true;
+    const rcOriginalTrue = !!(rcBaseline && rcBaseline.existed && rcBaseline.value === true);
+    if (rcBaseline && rcEnabled && !rcOriginalTrue) managed.add(FEATURES.REMOTE_CONNECTIONS);
+    const rcSource = !rcEnabled ? 'none' : rcBaseline && !rcOriginalTrue ? 'local-override' : 'config';
+    const state = describeState(currentEvaluation, {
+      enabled: rcEnabled,
+      source: rcSource,
+      configPath,
+      present: currentRc.exists,
+      value: currentRc.exists ? currentRc.value : null,
+    });
 
     if (opts.command === 'status') {
       io.log(JSON.stringify({
@@ -407,6 +617,11 @@ export async function run(argv, io = console) {
         originalState: baselineRaw === null ? 'empty' : 'cached-evaluation',
         locallyManaged: featureLabels(managed),
         effective: state,
+        codexConfig: {
+          path: configPath,
+          exists: configExists,
+          remoteConnections: { present: currentRc.exists, value: currentRc.exists ? currentRc.value : null },
+        },
         userEnvironment: {
           name: CACHE.ENV_NAME,
           value: opts.manageEnv ? readUserEnv() : '(not read)',
@@ -424,20 +639,44 @@ export async function run(argv, io = console) {
       desired = new Set();
     }
 
-    const desiredMaterialized = [...desired].every(f => f === FEATURES.ZH
+    // The Statsig cache only carries zh and computer-use. remote-connections
+    // lives in config.toml and is handled separately below.
+    const evalFeatures = new Set([...desired].filter(f => f !== FEATURES.REMOTE_CONNECTIONS));
+    const desiredMaterialized = [...evalFeatures].every(f => f === FEATURES.ZH
       ? isZhOverride(currentEvaluation) && isZhEffectivelyEnabled(currentEvaluation)
       : isCuOverride(currentEvaluation) && isCuEffectivelyEnabled(currentEvaluation));
-    const unchangedCache = desired.size === managed.size && [...desired].every(f => managed.has(f)) && desiredMaterialized;
-    const unchangedEnvDesired = desired.has(FEATURES.COMPUTER_USE);
+    const evalNeedsChange = !(evalFeatures.size === managedEval.size && [...evalFeatures].every(f => managedEval.has(f)) && desiredMaterialized);
+
+    // Target config action for remote_connections. The original value is
+    // remembered the first time this tool has to change it; if the user's
+    // original config already had `true`, we treat it as untouched original
+    // configuration (apply is a no-op and remove will not disable it).
+    let rcTarget = null;
+    let rcRecordBaseline = null;
+    if (desired.has(FEATURES.REMOTE_CONNECTIONS)) {
+      if (rcBaseline) {
+        if (!rcEnabled) rcTarget = { action: 'set', value: true };
+      } else if (!rcEnabled) {
+        rcRecordBaseline = { existed: currentRc.exists, value: currentRc.exists ? currentRc.value : null };
+        rcTarget = { action: 'set', value: true };
+      }
+    } else if (rcBaseline) {
+      const already = rcBaseline.existed
+        ? (currentRc.exists && currentRc.value === (rcBaseline.value === true))
+        : !currentRc.exists;
+      if (!already) rcTarget = rcBaseline.existed ? { action: 'set', value: rcBaseline.value === true } : { action: 'delete' };
+    }
+    const rcNeedsWrite = rcTarget !== null;
+
     const envName = CACHE.ENV_NAME;
     const baselineEnv = savedBackup
       ? (savedBackup.env && Object.hasOwn(savedBackup.env, envName) ? savedBackup.env[envName] : null)
       : (opts.manageEnv ? readUserEnv() : null);
     let currentEnv = null;
-    if (opts.manageEnv && opts.command !== 'status') currentEnv = readUserEnv();
+    if (opts.manageEnv) currentEnv = readUserEnv();
     // The environment flag is ours to manage only while Computer Use is
-    // requested/active, or for an explicit full restore. A Chinese-only
-    // operation must not clobber a flag the user changed independently.
+    // requested/active, or for an explicit full restore. Other operations
+    // must not clobber a flag the user changed independently.
     const envRelevant = opts.command === 'restore'
       || opts.features.has(FEATURES.COMPUTER_USE)
       || desired.has(FEATURES.COMPUTER_USE)
@@ -446,8 +685,9 @@ export async function run(argv, io = console) {
     const desiredEnv = wantComputerUse ? '1' : baselineEnv;
     const envNeedsChange = opts.manageEnv && envRelevant && desiredEnv !== currentEnv;
     const backupNeedsEnv = opts.manageEnv && desired.has(FEATURES.COMPUTER_USE) && savedBackup && !(savedBackup.env && Object.hasOwn(savedBackup.env, envName));
+    const backupNeedsRc = rcRecordBaseline !== null;
 
-    if (unchangedCache && !envNeedsChange && !backupNeedsEnv) {
+    if (!evalNeedsChange && !rcNeedsWrite && !envNeedsChange && !backupNeedsEnv && !backupNeedsRc) {
       if (rawSnapshot) fs.rmSync(rawSnapshot.backupDir, { recursive: true, force: true });
       io.log(opts.command === 'restore' ? '已是原始状态，无需修改。' : `已就绪：${featureLabels(desired).join('、') || '（无）'}，无需修改。`);
       return 0;
@@ -457,63 +697,99 @@ export async function run(argv, io = console) {
     if (desired.size === 0) {
       // Restore the user's original cache byte-for-byte at the JSON-value level.
       mutated = true;
-      if (baselineRaw === null) await db.del(evalKey);
-      else await db.put(evalKey, encodeLocalStorage(baselineRaw));
-      if (baselineMetaRaw === null) await db.del(metaKey);
-      else await db.put(metaKey, encodeLocalStorage(baselineMetaRaw));
-      if (opts.manageEnv && envRelevant && currentEnv !== baselineEnv) {
-        writeUserEnv(envName, baselineEnv);
-        mutated = true;
+      if (evalNeedsChange) {
+        if (baselineRaw === null) await db.del(evalKey);
+        else await db.put(evalKey, encodeLocalStorage(baselineRaw));
+        if (baselineMetaRaw === null) await db.del(metaKey);
+        else await db.put(metaKey, encodeLocalStorage(baselineMetaRaw));
       }
+      if (rcNeedsWrite) {
+        const newRaw = setRemoteConnectionsConfig(configRaw ?? '', rcTarget.action === 'set' ? rcTarget.value : null);
+        fs.mkdirSync(path.dirname(configPath), { recursive: true });
+        fs.writeFileSync(configPath, newRaw, 'utf8');
+        configRaw = newRaw;
+        configExists = true;
+      }
+      if (opts.manageEnv && envRelevant && currentEnv !== baselineEnv) writeUserEnv(envName, baselineEnv);
       io.log('已恢复首次修改前的原始缓存，并移除本工具添加的本地增强。');
       io.log(`原始状态：${baselineRaw === null ? '缓存条目不存在（应用默认）' : '保留的原始 Statsig 评估缓存'}`);
-      io.log(`生效功能：汉化=${isZhEffectivelyEnabled(baselineEvaluation)}；Computer Use=${isCuEffectivelyEnabled(baselineEvaluation)}`);
+      const finalRc = configRaw === null ? false : parseRemoteConnectionsConfig(configRaw).value === true;
+      io.log(`生效功能：汉化=${isZhEffectivelyEnabled(baselineEvaluation)}；Computer Use=${isCuEffectivelyEnabled(baselineEvaluation)}；SSH 远程连接=${finalRc}`);
       if (rawSnapshot) io.log(`本次修改前的文件级快照：${rawSnapshot.backupDir}`);
       return 0;
     }
 
-    const evaluation = buildEvaluation(baselineEvaluation, desired, now);
-    const envelope = baselineEnvelope
-      ? { ...baselineEnvelope, data: JSON.stringify(evaluation), receivedAt: now }
-      : { source: 'Network', data: JSON.stringify(evaluation), receivedAt: now, stableID: readStableId(entries) };
-    mutated = true;
-    await db.put(evalKey, encodeLocalStorage(envelope));
+    let verified = currentEvaluation;
+    if (evalNeedsChange) {
+      mutated = true;
+      const evaluation = buildEvaluation(baselineEvaluation, evalFeatures, now);
+      const envelope = baselineEnvelope
+        ? { ...baselineEnvelope, data: JSON.stringify(evaluation), receivedAt: now }
+        : { source: 'Network', data: JSON.stringify(evaluation), receivedAt: now, stableID: readStableId(entries) };
+      await db.put(evalKey, encodeLocalStorage(envelope));
 
-    const meta = metaEntry ? decodeLocalStorage(metaEntry[1]) : {};
-    meta[cacheName] = now;
-    await db.put(metaKey, encodeLocalStorage(meta));
+      const meta = metaEntry ? decodeLocalStorage(metaEntry[1]) : {};
+      meta[cacheName] = now;
+      await db.put(metaKey, encodeLocalStorage(meta));
+      // Re-read from LevelDB and verify the materialized state.
+      verified = parseEvaluation(parseEnvelope(await db.get(evalKey)));
+    }
+
+    if (rcNeedsWrite) {
+      let newRaw;
+      try { newRaw = setRemoteConnectionsConfig(configRaw ?? '', rcTarget.action === 'set' ? rcTarget.value : null); }
+      catch (error) { throw new Error(`无法更新 Codex 配置：${error.message}`); }
+      mutated = true;
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(configPath, newRaw, 'utf8');
+      configRaw = newRaw;
+      configExists = true;
+    }
 
     if (!savedBackup) {
+      mutated = true;
       const backup = {
         cache: baselineRaw,
         meta: baselineMetaRaw,
         savedAt: now,
         ...(opts.manageEnv ? { env: { [envName]: currentEnv } } : {}),
+        ...(rcRecordBaseline ? { config: { remoteConnections: rcRecordBaseline } } : {}),
       };
       await db.put(backupKey, encodeLocalStorage(backup));
-    } else if (backupNeedsEnv) {
-      savedBackup.env = { ...(savedBackup.env || {}), [envName]: baselineEnv };
+    } else if (backupNeedsEnv || backupNeedsRc) {
+      mutated = true;
+      if (backupNeedsEnv) savedBackup.env = { ...(savedBackup.env || {}), [envName]: baselineEnv };
+      if (backupNeedsRc) savedBackup.config = { ...(savedBackup.config || {}), remoteConnections: rcRecordBaseline };
       await db.put(backupKey, encodeLocalStorage(savedBackup));
     }
-    if (opts.manageEnv && envNeedsChange) writeUserEnv(envName, desiredEnv);
+    if (opts.manageEnv && envNeedsChange) {
+      mutated = true;
+      writeUserEnv(envName, desiredEnv);
+    }
 
-    // Re-read from LevelDB and verify the materialized state.
-    const verifiedEnvelope = parseEnvelope(await db.get(evalKey));
-    const verified = parseEvaluation(verifiedEnvelope);
-    for (const f of desired) {
+    for (const f of evalFeatures) {
       if (f === FEATURES.ZH && !isZhEffectivelyEnabled(verified)) throw new Error('写入校验失败：汉化语言层未生效');
       if (f === FEATURES.COMPUTER_USE && !isCuEffectivelyEnabled(verified)) throw new Error('写入校验失败：Computer Use 门控未生效');
     }
     for (const f of [FEATURES.ZH, FEATURES.COMPUTER_USE]) {
-      if (!desired.has(f) && (f === FEATURES.ZH ? isZhOverride(verified) : isCuOverride(verified))) throw new Error(`写入校验失败：${f} 本地覆盖未清除`);
+      if (!evalFeatures.has(f) && (f === FEATURES.ZH ? isZhOverride(verified) : isCuOverride(verified))) throw new Error(`写入校验失败：${f} 本地覆盖未清除`);
+    }
+    const finalRcState = parseRemoteConnectionsConfig(configRaw ?? '');
+    if (desired.has(FEATURES.REMOTE_CONNECTIONS)) {
+      if (!(finalRcState.exists && finalRcState.value === true)) throw new Error('写入校验失败：remote_connections 未生效');
+    } else if (rcBaseline) {
+      const ok = rcBaseline.existed
+        ? (finalRcState.exists && finalRcState.value === (rcBaseline.value === true))
+        : !finalRcState.exists;
+      if (!ok) throw new Error('写入校验失败：remote_connections 未恢复到原始状态');
     }
 
     io.log(`${opts.command === 'apply' ? '已启用' : '已更新'}：${featureLabels(desired).join('、')}`);
-    io.log(`汉化=${isZhEffectivelyEnabled(verified)}；Computer Use=${isCuEffectivelyEnabled(verified)}`);
+    io.log(`汉化=${isZhEffectivelyEnabled(verified)}；Computer Use=${isCuEffectivelyEnabled(verified)}；SSH 远程连接=${finalRcState.value === true}`);
     if (opts.manageEnv) io.log(`用户环境变量 ${envName}=${desiredEnv ?? '（未设置）'}`);
     io.log(`本次修改前的文件级快照：${rawSnapshot.backupDir}`);
     if (!desired.has(FEATURES.ZH)) io.log('提示：未启用汉化，界面语言将取决于原版设置/原始缓存。');
-    io.log('下一步：从原来的开始菜单入口正常打开 Codex；Computer Use 请新建一个会话再测试。');
+    io.log('下一步：从原来的开始菜单入口正常打开 Codex；Computer Use 与 SSH 远程连接请新建或重新打开会话再测试。');
     return 0;
   } catch (error) {
     io.error(`操作失败：${error?.message || error}`);

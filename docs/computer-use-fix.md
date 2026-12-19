@@ -1,7 +1,7 @@
 # Windows 版 Codex Desktop：Computer Use 修复与可选本地增强
 
 > 实测环境：Microsoft Store 版 `OpenAI.Codex 26.1215.4371.0`（x64），Windows 11，中文界面，未登录官方账号、使用第三方 Responses 兼容 provider。
-> 首次修复：2026-12-19。项目更新：同一缓存管理扩展为“汉化 / Computer Use 分别可选”。
+> 首次修复：2026-12-19。项目更新：统一管理器扩展为“汉化 / Computer Use / SSH 远程连接”分别可选。
 
 ## 现象
 
@@ -30,32 +30,35 @@ bundled_plugins_reconcile_skipped_features_unavailable reason=focus
 
 ## 从单项修复到可选功能
 
-最初的修复脚本是 `repair-computer-use-cache.mjs`，只会在已有中文合成缓存上补 Computer Use 门控。为了便于开源给不同需求的用户，项目现在提供统一管理器 [`tools/codex-local-features.mjs`](../tools/codex-local-features.mjs)：
+最初的修复脚本是 `repair-computer-use-cache.mjs`，只会在已有中文合成缓存上补 Computer Use 门控。为了便于开源给不同需求的用户，项目现在提供统一管理器 [`tools/codex-local-features.mjs`](../tools/codex-local-features.mjs)，管理三项互相独立的功能：
 
 | 需求 | 命令（先完全退出 Codex） |
 | --- | --- |
 | 只启用汉化 | `node tools/codex-local-features.mjs apply --zh` |
 | 只启用 Computer Use | `node tools/codex-local-features.mjs apply --computer-use` |
-| 两项都启用 | `node tools/codex-local-features.mjs apply --zh --computer-use` |
-| 关闭 Computer Use、保留汉化 | `node tools/codex-local-features.mjs remove --computer-use` |
-| 关闭汉化、保留 Computer Use | `node tools/codex-local-features.mjs remove --zh` |
-| 恢复首次修改前的缓存与环境变量 | `node tools/codex-local-features.mjs restore` |
+| 只启用 SSH 远程连接 | `node tools/codex-local-features.mjs apply --remote-connections` |
+| 三项都启用 | `node tools/codex-local-features.mjs apply --zh --computer-use --remote-connections` |
+| 关闭 Computer Use、保留其他 | `node tools/codex-local-features.mjs remove --computer-use` |
+| 关闭汉化、保留其他 | `node tools/codex-local-features.mjs remove --zh` |
+| 关闭 SSH 远程连接、保留其他 | `node tools/codex-local-features.mjs remove --remote-connections` |
+| 恢复首次修改前的缓存、环境变量与配置 | `node tools/codex-local-features.mjs restore` |
 | 查看受管项、有效值和备份 | `node tools/codex-local-features.mjs status` |
 
 旧的 `node tools/repair-computer-use-cache.mjs` 仍可用，现在是 `apply --computer-use` 的兼容别名，不会关闭已有汉化。
 
-### 统一管理器如何保持两项独立
+### 统一管理器如何保持三项独立
 
-两项功能写同一个缓存条目，不能各自直接覆盖。统一管理器在首次修改前保存一份原始评估缓存与时间戳基线；每次根据“原始基线 + 当前启用的本地功能”重新生成：
+`--zh` 与 `--computer-use` 写同一个 Statsig 缓存条目，不能各自直接覆盖；`--remote-connections` 独立读写 `config.toml`。统一管理器在首次修改前保存原始评估缓存与时间戳基线，并在首次接管 `remote_connections` 时记录其原始状态；每次根据“原始基线 + 当前启用的本地功能”生成：
 
 - `--zh`：设置 `dynamic_configs["72216192"]` 与 `layer_configs["72216192"]` 为 `rule_id: "local-zh"`、`enable_i18n: true`、`locale_source: "IDE"`；
 - `--computer-use`：设置 `feature_gates["1506311413"]`、`feature_gates["410065390"]` 与 `dynamic_configs["741821319"]` 为 `rule_id: "local-cua"` 的放行值，并设置当前用户环境变量 `CODEX_ELECTRON_ENABLE_WINDOWS_COMPUTER_USE=1`；
-- 原始缓存里的真实门控、其他 Layer、动态配置、时间戳元数据在修改和恢复时都会保留；
-- `apply` 只增开所选项，`remove` 只关闭指定项，`restore` 回到原始基线并恢复原环境变量值。
+- `--remote-connections`：在 `%USERPROFILE%\.codex\config.toml` 的 `[features]` 下写入/恢复 `remote_connections = true|false`（原始不存在则删除该行），不改 Statsig 缓存；详见 [SSH 远程连接开关说明](remote-connections.md)；
+- 原始缓存里的真实门控、其他 Layer、动态配置、时间戳元数据在修改和恢复时都会保留；`config.toml` 的其他表、注释与换行风格也会保留；
+- `apply` 只增开所选项，`remove` 只关闭指定项，`restore` 回到原始基线并恢复原环境变量与配置值。
 
-基线同时存于 Codex 自己的 Local Storage 键 `__chatgpt_zh_cache_backup__.statsig.cached.evaluations.<hash>`；因此即使原始状态在 Statsig 缓存里没有评估条目，`restore` 后仍可凭基线记忆重新单独启用 Computer Use。每次修改前另有物理快照，默认位于 `%USERPROFILE%\.codex\backups\codex-local-features-<UTC时间>\`。
+基线同时存于 Codex 自己的 Local Storage 键 `__chatgpt_zh_cache_backup__.statsig.cached.evaluations.<hash>`（含 `config.remoteConnections` 原始状态）；因此即使原始状态在 Statsig 缓存里没有评估条目，`restore` 后仍可凭基线记忆重新单独启用 Computer Use。每次修改前另有物理快照，默认位于 `%USERPROFILE%\.codex\backups\codex-local-features-<UTC时间>\`，修改配置时快照还包含原 `config.toml` 副本。
 
-旧版 `enable-zh.mjs` 继续保留为 CDP 兼容工具，并已改为合并保留现有 `feature_gates` / `dynamic_configs` / `layer_configs`，重复跑汉化不会再清空 Computer Use 门控。其旧 `restore` 仍恢复整个原始评估缓存，因此同时管理两项功能时推荐统一管理器。
+旧版 `enable-zh.mjs` 继续保留为 CDP 兼容工具，并已改为合并保留现有 `feature_gates` / `dynamic_configs` / `layer_configs`，重复跑汉化不会再清空 Computer Use 门控。其旧 `restore` 仍恢复整个原始评估缓存，因此同时管理多项功能时推荐统一管理器。
 
 ## 本机正常启动后由 Codex 自己完成的动作
 
@@ -97,22 +100,23 @@ bundled_plugins_reconcile_skipped_features_unavailable reason=focus
 
 ### 隔离缓存自动化验证
 
-`npm test`（`tests/codex-local-features.test.mjs`）在临时 LevelDB 副本上进行状态转换，不动正在运行的 Codex。已验证：
+`npm test`（`tests/codex-local-features.test.mjs`）在临时 LevelDB 与临时 `config.toml` 上进行状态转换，不动正在运行的 Codex。共 7 项测试，已验证：
 
 - 基线为真实官方风格评估缓存时：未知/原有门控、动态配置、Layer、元数据都保留；
-- 仅 `--zh`、仅 `--computer-use`、两者同时启用；
+- 仅 `--zh`、仅 `--computer-use`、仅 `--remote-connections`、三项同时启用；
 - 重复启用完全幂等，不更新时间戳、不改原始字节；
-- `remove --computer-use` 只清本地 Computer Use 项并保留中文；`remove --zh` 保留 Computer Use；
-- `restore` 精确恢复原始评估数据和元数据；
+- `remove --computer-use` 只清本地 Computer Use 项并保留中文；`remove --zh` 保留 Computer Use；`remove --remote-connections` 按基线恢复配置且不影响其他项；
+- `restore` 精确恢复原始评估数据、元数据和 `config.toml`；
 - 原始评估为空时，恢复后仍可单独启用 Computer Use，再恢复为空；
 - 对旧版 `local-zh` 合成缓存升级；`repair-computer-use-cache.mjs` 别名不关闭中文；
-- 用户环境变量逻辑在正式运行中管理，隔离测试传 `--no-env`，不会改本机注册表。
+- `remote_connections` 配置编辑只改目标布尔值，保留其他表、注释、CRLF 与根级 dotted key；原始为 `true` 时 apply/remove/restore 均不关闭它，原始为 `false` 时 remove 精确恢复；
+- 用户环境变量逻辑在正式运行中管理，隔离测试传 `--no-env` 且始终用临时 `--config`，不会改本机注册表或配置。
 
 ## 边界与更新后处理
 
 - 依赖当前版本的 Statsig 缓存格式、门控 ID、插件资源结构和用户 `localStorage`。只对 `26.1215.4371.0`（应用资源 `26.1215.40051`）实测；未来更新、清缓存、换账号或远程 Statsig 成功下发真实评估后可能需要重新检查或重跑。
 - 首次使用统一管理器时，原版应已启动过一次并生成 Statsig 评估缓存条目；若原缓存为空，`restore` 后会记住内部基线名称，可直接重新启用任意功能。完全未初始化的新配置请先正常打开一次原版。
 - 统一管理器需要 `classic-level`：优先使用仓库 `node_modules`，也会自动发现旧版 Browser 插件缓存里的依赖。msix 包内不保证某路径始终存在，公开仓库用户可按 README 在根目录 `npm install`。
-- 环境变量只影响 Windows 原生 Computer Use。本机未登录官方账号，官方账号/订阅相关的应用内 Browser、Chrome 原生扩展桥、Remote、Cloud 等不在修复范围；不绕过任何授权。
-- 旧配置里 `[features].remote_connections = true` 被当前 CLI 判为未识别键并忽略，不属于 Computer Use 的阻碍；首次修复时已移除该无效项。未改用户的模型 provider、API Key 或模型。
+- 环境变量只影响 Windows 原生 Computer Use。本机未登录官方账号，官方账号/订阅相关的应用内 Browser、Chrome 原生扩展桥、Cloud、远程控制授权等不在修复范围；不绕过任何授权。SSH 本地连接开关由可选项 `--remote-connections` 单独管理，见 [SSH 远程连接开关说明](remote-connections.md)。
+- `[features].remote_connections = true` 是**桌面端渲染层（webview）读取的 SSH / Remote 连接总开关**，不能用 CLI 的“未识别特性键”警告来判断它无效。删除后桌面端仍可能自动建立 SSH 连接，但 `config.features.remote_connections` 缺失会让界面判定 Remote connections 为 disabled，提交消息时被 `remote-connections-disabled` 拦截。首次修复曾误删它导致 SSH 远程会话不可用，随后已恢复，并把它作为独立可选项纳入 `--remote-connections`：只有用户明确要求时才会写入，`remove` / `restore` 按首次接管前的原值恢复。未改用户的模型 provider、API Key 或模型。
 - 修复不改 `webview.asar`、`app.asar`、`ChatGPT.exe`、`codex.exe` 或 `WindowsApps` 中任何文件。

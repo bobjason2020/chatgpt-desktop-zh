@@ -1,27 +1,23 @@
-# Codex Windows 本地可选增强：汉化 / Computer Use
+# Codex Windows 本地可选增强：汉化 / Computer Use / SSH 远程连接
 
-这个仓库为 Microsoft Store 原版 **Codex / ChatGPT 桌面端（Windows x64）** 提供两项互相独立、可恢复的本地增强：**简体中文界面**与 **原生 Windows Computer Use**。它只改当前用户下 Codex 自己的运行缓存（及 Computer Use 所需的用户环境变量），不改 `WindowsApps` 安装文件。
+这个仓库为 Microsoft Store 原版 **Codex / ChatGPT 桌面端（Windows x64）** 提供三项互相独立、可恢复的本地增强：**简体中文界面**、**原生 Windows Computer Use** 与 **SSH / Remote 连接开关**。它只改当前用户下 Codex 自己的运行缓存、用户环境变量与 `config.toml` 中的 `[features].remote_connections`，不改 `WindowsApps` 安装文件。
 
-> 非官方、本地、可恢复。当前统一管理器实测版本：`OpenAI.Codex 26.1215.4371.0` x64（应用资源 `26.1215.40051`），Windows 11。若官方/你的账号环境已原生支持所需功能，不需要本仓库。
+> 非官方、本地、可恢复。Statsig 相关功能（汉化 / Computer Use）实测版本：`OpenAI.Codex 26.1215.4371.0` x64（应用资源 `26.1215.40051`）；`remote_connections` 开关在 `26.1215.4371.0` 与 `26.1215.5372.0` 桌面端核对，Windows 11。若官方/你的账号环境已原生支持所需功能，不需要本仓库。
 
 ## 给使用 Agent 的人
 
-直接复制下面任意一句发给你的 agent。第一条两项都启用；后面两条分别只启用其中一项：
+直接复制下面任意一句发给你的 agent。第一条三项全部启用；第二条会让 agent 先用 Question 向你提问并让你勾选（可多选）需要的功能，若你已在提示词里明确写出要启用哪些功能，则直接按你写的执行、不再提问。
+
+**全部启用（汉化 + Computer Use + SSH 远程连接）：**
 
 ```text
-请先阅读并严格按 https://github.com/bobjason2020/chatgpt-desktop-zh 的 README「Agent 执行手册」操作，为我的 Windows 版 Codex 同时启用「汉化 + Computer Use」，先核对版本与前置条件、保留备份，完成后验证并汇报如何恢复。
+请先阅读并严格按 https://github.com/bobjason2020/chatgpt-desktop-zh 的 README「Agent 执行手册」操作，为我的 Windows 版 Codex 同时启用「汉化 + Computer Use + SSH 远程连接」三项功能，先核对版本与前置条件、保留备份，完成后验证并汇报如何恢复。
 ```
 
-只要中文界面：
+**按需启用（由 agent 发 Question 让我勾选）：**
 
 ```text
-请先阅读并严格按 https://github.com/bobjason2020/chatgpt-desktop-zh 的 README「Agent 执行手册」操作，为我的 Windows 版 Codex 只启用「汉化」，先核对版本与前置条件、保留备份，完成后验证并汇报如何恢复。
-```
-
-只要 Computer Use：
-
-```text
-请先阅读并严格按 https://github.com/bobjason2020/chatgpt-desktop-zh 的 README「Agent 执行手册」操作，为我的 Windows 版 Codex 只启用「Computer Use」，先核对版本与前置条件、保留备份，完成后验证并汇报如何恢复。
+请先阅读并严格按 https://github.com/bobjason2020/chatgpt-desktop-zh 的 README「Agent 执行手册」操作，为我的 Windows 版 Codex 配置本地增强。如果我在本提示词里已经明确指定了要启用哪些功能，就直接按我指定的执行，不要提问；否则请先使用 Question 工具向我提问，让我勾选（可多选）需要启用哪些功能：汉化、Computer Use、SSH 远程连接。按我勾选的结果执行，先核对版本与前置条件、保留备份，完成后验证并汇报如何恢复。
 ```
 
 两点提醒：
@@ -33,23 +29,24 @@
 
 # Agent 执行手册
 
-> 给执行代理：以下步骤是操作规范，不是背景阅读。不要凭印象改注册表、安装目录或 LevelDB；使用仓库脚本完成写入并验证。只有用户明确要求的可选项才启用，不要默认全开。不要向用户复述 API Key、Token 或其他配置机密。
+> 给执行代理：以下步骤是操作规范，不是背景阅读。不要凭印象改注册表、安装目录、LevelDB 或 `config.toml`；使用仓库脚本完成写入并验证。只有用户明确要求的可选项才启用，不要默认全开；若用户没有在提示词里明确指定功能，按第 1 步用 Question 工具让用户勾选后再执行。不要向用户复述 API Key、Token 或其他配置机密。
 
 ## 0. 目标、范围与硬约束
 
-目标：按用户选择，在目标机器上启用以下一项或两项，并完成验证与交接。
+目标：按用户选择，在目标机器上启用以下一项或多项，并完成验证与交接。
 
 - `zh`：让原版加载自带的简体中文语言资源。
 - `computer-use`：放行并启动 Windows 原生 Computer Use（Electron 主进程原生管道 → `@oai/sky` → Windows helper）。
+- `remote-connections`：在 Codex 的 `config.toml` 写入 `[features].remote_connections = true`，打开桌面端读取的 SSH / Remote 连接总开关，使 `.ssh/config` 中发现的远程主机可用并在远程会话中正常提交消息。
 
 硬约束：
 
-1. 目标平台仅 Windows x64；统一管理器只对已验证的 `OpenAI.Codex 26.1215.4371.0`（资源 `26.1215.40051`）负责。版本不同先停下核对并告知用户，不要盲写。
+1. 目标平台仅 Windows x64；Statsig 功能只对已验证的 `OpenAI.Codex 26.1215.4371.0`（资源 `26.1215.40051`）负责，`remote-connections` 开关已在 `26.1215.4371.0` / `26.1215.5372.0` 核对。版本不同先停下核对并告知用户，不要盲写。
 2. **不要修改** `C:\Program Files\WindowsApps\OpenAI.Codex_*\` 内任何文件，不要复制/破解应用，不要改模型 provider、API Key、Token、账号、订阅、代理或安全软件。
-3. 所有缓存写入必须使用 [codex-local-features.mjs](tools/codex-local-features.mjs)。不要手改 LevelDB；不要用脚本发 UI 输入或注入进程。
-4. 运行任何管理器命令（包括 `status`）前，目标 Codex 必须**完全退出**：Chromium LocalStorage LevelDB 是单写者。若输出提示仍被占用，停止并让用户退出，不要强制杀进程，除非用户明确授权且确认没有未保存工作。
-5. 不为“验证”而点击、输入、打开应用或修改用户窗口。Computer Use 的端到端验证只用只读的窗口枚举，并先确认这是用户允许的。
-6. 不要把本机备份、日志全文、配置全文或用户窗口标题贴到公开 issue/回复里。只汇报经过筛选的状态与验证证据。
+3. 所有缓存与配置写入必须使用 [codex-local-features.mjs](tools/codex-local-features.mjs)。不要手改 LevelDB 或 `config.toml`；不要用脚本发 UI 输入或注入进程。**尤其不要因为 CLI 警告 `unknown feature key: remote_connections` 就删除该键**：CLI 不认识这个桌面端专用键，但桌面端 webview 会读取它作为 SSH / Remote 连接开关。
+4. 运行任何管理器命令（包括 `status`）前，目标 Codex 必须**完全退出**：Chromium LocalStorage LevelDB 是单写者，`config.toml` 也不应在应用运行时修改。若输出提示仍被占用，停止并让用户退出，不要强制杀进程，除非用户明确授权且确认没有未保存工作。
+5. 不为“验证”而点击、输入、打开应用或修改用户窗口。Computer Use 的端到端验证只用只读的窗口枚举，并先确认这是用户允许的；SSH 远程连接只读日志验证即可，不要替用户发送远程会话消息。
+6. 不要把本机备份、日志全文、`config.toml` 全文、SSH 别名/主机地址或用户窗口标题贴到公开 issue/回复里。只汇报经过筛选的状态与验证证据。
 
 ## 1. 根据用户意图确定功能
 
@@ -57,18 +54,24 @@
 | --- | --- |
 | 只要中文界面 | `apply --zh` |
 | 只要 Computer Use | `apply --computer-use` |
-| 两项都要 | `apply --zh --computer-use` |
-| 只关闭 Computer Use，保留汉化 | `remove --computer-use` |
-| 只关闭汉化，保留 Computer Use | `remove --zh` |
-| 还原首次修改前的原始评估缓存与环境变量 | `restore` |
+| 只要 SSH 远程连接 | `apply --remote-connections` |
+| 三项都要 | `apply --zh --computer-use --remote-connections` |
+| 只关闭 Computer Use，保留其他 | `remove --computer-use` |
+| 只关闭汉化，保留其他 | `remove --zh` |
+| 只关闭 SSH 远程连接（恢复该键被接管前的原值），保留其他 | `remove --remote-connections` |
+| 还原首次修改前的原始评估缓存、环境变量与 `remote_connections` | `restore` |
 | 只检查状态 | `status` |
-| 想重新启用其中一项 | 再运行对应 `apply`，不会关闭另一项 |
+| 想重新启用其中一项 | 再运行对应 `apply`，不会关闭其他项 |
 
-`apply` 是**增量启用**。用户意图不明确时先问一句，不要默认全开。若用户是来“修复无法使用 Computer Use”，且未要求关闭中文，通常目标是 `apply --computer-use`（保留已有汉化）。
+`apply` 是**增量启用**。若用户已在提示词或对话中明确指定要启用哪些功能，直接按上表映射执行，不要重复提问。若用户没有明确指定，不要默认全开，也不要替用户猜：使用提问 / `Question` 工具向用户提问，提供「汉化」「Computer Use」「SSH 远程连接」三个可多选选项，等用户勾选后再执行。
+
+若用户是来“修复无法使用 Computer Use”，且未要求关闭中文，通常目标是 `apply --computer-use`（保留已有汉化）。若用户反馈 Codex 的 SSH 远程会话能连上但不能发消息、提示 Remote connections are disabled，通常目标是 `apply --remote-connections`。
+
+`remote-connections` 的基线语义与官方缓存相同：如果用户原始 `config.toml` 里本来就是 `remote_connections = true`，`apply --remote-connections` 是无操作，`remove` / `restore` 也不会把用户自己开启的设置关掉；只有在原始值为缺失或 `false` 时，`remove` / `restore` 才会删除该行或恢复为 `false`。
 
 ## 2. 只读预检
 
-在 PowerShell 中核对，不要在这一步写缓存：
+在 PowerShell 中核对，不要在这一步写缓存或配置：
 
 ```powershell
 node --version
@@ -81,7 +84,7 @@ if ($pkg) { $pkg.PackageFullName; $pkg.InstallLocation }
 ```
 
 - `Get-AppxPackage` 在某些受限 agent 沙箱里会拒绝访问。此时可从已有 Codex 进程路径、开始菜单或日志确认版本，不要为了查询去提升权限。
-- 预期包名形如 `OpenAI.Codex_26.1215.4371.0_x64__2p2nqsd0c76g0`。不是 `26.1215.4371.0` 就停下，报告检测到的版本与 README 支持范围。
+- 预期包名形如 `OpenAI.Codex_26.1215.4371.0_x64__2p2nqsd0c76g0`。Statsig 功能不是 `26.1215.4371.0` 时先停下，报告检测到的版本与 README 支持范围；仅使用 `--remote-connections` 时可在 `26.1215.5372.0` 上执行，但仍应先用 `status` 核对结果。
 - 仅在启用 `zh` 时检查语言偏好：
 
   ```powershell
@@ -89,6 +92,14 @@ if ($pkg) { $pkg.PackageFullName; $pkg.InstallLocation }
   ```
 
   原版需先在 **Settings → General → App language → 简体中文** 保存过。缺失时让用户设置（或仅在你本来就有权限操作目标 UI 时设置），不要伪造其他语言配置。
+
+- 仅在启用 `remote-connections` 时只读查看当前开关（不要把整个文件贴出来）：
+
+  ```powershell
+  Select-String -LiteralPath "$env:USERPROFILE\.codex\config.toml" -Pattern '^\s*remote_connections\s*='
+  ```
+
+  该键属于 `[features]` 表，或写作根级 `features.remote_connections = true`。若原文件用了内联表 `features = { ... }`，管理器会拒绝自动修改并请用户改为 `[features]` 表。
 
 - 新环境需要原版**正常启动过一次**，让 Statsig 创建 `statsig.cached.evaluations.<hash>` 与 `statsig.stable_id.*`。若从未启动，先从正常入口打开、等主界面加载，再让用户完全退出。不要用调试端口启动。
 - 完全退出后再确认：
@@ -135,17 +146,21 @@ node .\tools\codex-local-features.mjs apply --zh
 # 仅 Computer Use
 node .\tools\codex-local-features.mjs apply --computer-use
 
-# 两者同时启用
-node .\tools\codex-local-features.mjs apply --zh --computer-use
+# 仅 SSH 远程连接
+node .\tools\codex-local-features.mjs apply --remote-connections
+
+# 三项同时启用
+node .\tools\codex-local-features.mjs apply --zh --computer-use --remote-connections
 ```
 
-期望：退出码 `0`；末行显示 `下一步：...正常打开 Codex`；输出给出本次修改前的文件级快照路径。重复执行不会重写已就绪的缓存（幂等）。`--no-env` 只供测试/诊断，真实交付不要使用。
+期望：退出码 `0`；末行显示 `下一步：...正常打开 Codex`；输出给出本次修改前的文件级快照路径（若修改了配置，快照目录里同时包含 `config.toml` 副本）。重复执行不会重写已就绪的缓存或配置（幂等）。`--no-env` 只供测试/诊断，真实交付不要使用。只启用 `--remote-connections` 时不应改写 Statsig 缓存。
 
 若要关闭某一项，同样先完全退出：
 
 ```powershell
 node .\tools\codex-local-features.mjs remove --computer-use
 node .\tools\codex-local-features.mjs remove --zh
+node .\tools\codex-local-features.mjs remove --remote-connections
 node .\tools\codex-local-features.mjs restore
 ```
 
@@ -205,6 +220,30 @@ $logs | Select-String -Pattern 'component=cua-helper|computer-use native pipe st
 - 启动后原版界面/菜单应为简体中文。需要从应用层确认时，可在用户允许下观察界面，或用原版自己的 `window.__STATSIG__` 状态确认 Layer 来源；不要仅凭进程命令行 `--lang=zh-CN` 判定界面已汉化；
 - 再次完全退出后运行 `status`，应看到 `effective.zh.enabled: true`。如果 `status` 因占用失败，不要绕过锁硬读；等待退出。
 
+### 5.3 启用 SSH 远程连接时的验证
+
+`apply --remote-connections` 成功输出 `SSH 远程连接=true`，`status` 中应看到：
+
+- `effective.remoteConnections.enabled: true`，`source` 为 `local-override`（由本工具写入）或 `config`（用户原本已开启）；
+- `codexConfig.remoteConnections` 为 `{ "present": true, "value": true }`。
+
+正常启动后，在启动时刻之后新增的桌面主日志里只读检查：
+
+```powershell
+$since = (Get-Date).AddMinutes(-3)   # 设为本次启动前的时刻更准确
+$logRoot = "$env:LOCALAPPDATA\Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Local\Codex\Logs"
+Get-ChildItem $logRoot -Recurse -File | Where-Object { $_.LastWriteTime -ge $since } |
+  Select-String -Pattern 'remote-connections/discovery\] discovery_completed|selected app-server transport hostId=remote-ssh-discovered|Composer send blocked reasons=remote-connections-disabled'
+```
+
+通过标准：
+
+1. 出现 `remote-connections/discovery] discovery_completed collectedAliasCount=<N>` 且 `N` 大于 0（取决于用户 `.ssh/config` 中实际配置的主机；不要把别名贴到公开回复里）；
+2. 出现 `selected app-server transport hostId=remote-ssh-discovered:<alias>`，并在稍后出现 `Transport start success ... transport=websocket` 或 `remote_connections.connection_state_changed ... state=connected`；
+3. **没有** `Composer send blocked reasons=remote-connections-disabled`。若用户尝试在远程会话中发送消息后仍出现该行，说明开关没有生效（配置路径不对、未保存重启或版本不兼容），按第 6 步处理。
+
+说明：开关缺失时桌面端仍可能自动建立 SSH websocket 并显示连接已存在，但渲染层会判定 Remote connections 为 disabled，提交消息被拦截。仅检查“连上了”不够，必须确认没有 `remote-connections-disabled`。不要替用户发送测试消息；可请用户在远程线程中自行发送一条验证。
+
 ## 6. 异常处理与安全回滚
 
 按工具退出码与输出处理，不要自行猜：
@@ -215,14 +254,18 @@ $logs | Select-String -Pattern 'component=cua-helper|computer-use native pipe st
 | 提示缺少 `classic-level` | 在仓库根目录 `npm install` 后重试；不要复制可执行文件到应用安装目录 |
 | 提示被占用 / `LOCKED` | 目标 Codex 未完全退出。请用户保存工作后从托盘退出，再重试；不要擅自强杀 |
 | 提示找不到评估缓存 | 先正常启动原版一次并等界面加载，再完全退出；不要手工创建 LevelDB |
+| 配置提示内联表 / 布尔值 / 重复键 | 停止自动编辑，请用户把 `[features]` 整理为普通表后重试；不要暴力重写用户配置 |
+| CLI 警告 `unknown feature key: remote_connections` | CLI 不认识桌面端专用键，属预期警告；**不要删除该键**，以 `status` 与桌面端日志为准 |
+| 日志出现 `Composer send blocked reasons=remote-connections-disabled` | `config.toml` 的 `[features].remote_connections = true` 未被桌面端读到。确认修改的是目标用户的配置、完全退出后重新运行 `apply --remote-connections` 并从正常入口启动；仍失败则报告版本与脱敏后的状态 |
 | `apply` 校验失败或写入异常 | 记下输出与快照路径，停止；不要在失败状态上反复叠加写入 |
 | 启动后只有 skipped / failed，没有 `startup ready` | 先确认等够时间、版本相符、状态确为启用；收集过滤后的关键日志与版本报告。不要改 `WindowsApps` 二进制、禁用安全软件或编造成功 |
-| 用户要撤销 | 完全退出后用 `remove --...` 或 `restore`；原始官方缓存本身已启用某项时，撤销本地覆盖后它仍可能保持启用，这是预期 |
+| 用户要撤销 | 完全退出后用 `remove --...` 或 `restore`；原始官方缓存或配置本身已启用某项时，撤销本地覆盖后它仍可能保持启用，这是预期 |
 
 恢复语义：
 
-- 管理器首次修改前会在 Codex 自己的 Local Storage 保存原始评估缓存与时间戳基线（内部键 `__chatgpt_zh_cache_backup__.statsig.cached.evaluations.<hash>`）；每次修改前另有文件级快照，默认在 `%USERPROFILE%\.codex\backups\codex-local-features-<UTC时间>\`。
+- 管理器首次修改前会在 Codex 自己的 Local Storage 保存原始评估缓存与时间戳基线（内部键 `__chatgpt_zh_cache_backup__.statsig.cached.evaluations.<hash>`）；每次修改前另有文件级快照，默认在 `%USERPROFILE%\.codex\backups\codex-local-features-<UTC时间>\`，修改配置时快照还包含原 `config.toml` 副本。
 - `restore` 恢复原始评估条目/时间戳和首次记录的用户环境变量。原缓存为空则删除本地创建的评估条目。内部基线标记会保留以便之后可以重新单独启用功能，它本身不启用任何功能。
+- `remote_connections` 第一次被本工具接管前，管理器会把它的原始状态 `{ existed, value }` 记入同一内部备份记录的 `config.remoteConnections`。之后 `remove --remote-connections` 或 `restore` 会：原始不存在则删除该行；原始为 `false` 则恢复为 `false`；原始为 `true` 则不会关闭它。编辑只针对该布尔值，保留其他表、注释与换行风格。
 - 不要用文件快照直接覆盖正在运行的 Codex 数据；常规撤销只用 CLI。只有 CLI 完全不可用且用户明确要求紧急恢复时，才在目标完全退出并另存当前数据后考虑离线回滚。
 - 旧版 `tools/enable-zh.mjs` 的 `restore` 以整条缓存为单位，可能同时移除 Computer Use 的本地门控。管理可选功能统一优先用 `codex-local-features.mjs`；`repair-computer-use-cache.mjs` 只是 `apply --computer-use` 的兼容别名。
 
@@ -232,32 +275,34 @@ $logs | Select-String -Pattern 'component=cua-helper|computer-use native pipe st
 
 - 目标应用版本、系统与选择的功能；
 - 执行的命令（不含任何凭据）及退出码；
-- 验证证据：`effective` 状态、`computer-use native pipe startup ready`、管道存在、插件状态；是否完成模型端到端检查；
+- 验证证据：`effective` 状态（含 `remoteConnections`）、`computer-use native pipe startup ready`、管道存在、插件状态；是否完成模型端到端检查；SSH 日志是否为 connected 且无 `remote-connections-disabled`；
 - 备份路径；如何只关闭某项或整体 `restore`；
 - 未验证项或异常。若没有做到端到端验证，明确说只验证到了哪一层。
 
-不要粘贴完整 `config.toml`、日志或窗口标题列表；其中可能含 API Key、会话内容和隐私。
+不要粘贴完整 `config.toml`、日志、SSH 别名/主机地址或窗口标题列表；其中可能含 API Key、会话内容和隐私。
 
 ## 8. 工具实现与维护资料
 
-统一管理器：[tools/codex-local-features.mjs](tools/codex-local-features.mjs)。它离线读写 Codex 的 Local Storage LevelDB，按“原始基线 + 所选本地覆盖”生成 Statsig 评估：
+统一管理器：[tools/codex-local-features.mjs](tools/codex-local-features.mjs)。它离线读写 Codex 的 Local Storage LevelDB，按“原始基线 + 所选本地覆盖”生成 Statsig 评估；`remote-connections` 则独立修改 `config.toml`：
 
 - `--zh`：`layer_configs["72216192"]` / `dynamic_configs["72216192"]`，`rule_id: "local-zh"`，`enable_i18n: true`、`locale_source: "IDE"`。
 - `--computer-use`：`feature_gates["1506311413"]`（Computer Use）、`feature_gates["410065390"]`（放行桌面特性发布的外部浏览器前置检查）、`dynamic_configs["741821319"]`（插件自动安装配置），标记 `rule_id: "local-cua"`；并管理用户环境变量 `CODEX_ELECTRON_ENABLE_WINDOWS_COMPUTER_USE=1`。
-- 两项共用同一 Statsig 评估缓存，但分别记录自己的标记；不要改回各自重写整个评估的旧做法。
+- `--remote-connections`：默认修改 `%USERPROFILE%\.codex\config.toml` 的 `[features] remote_connections = true`（也识别根级 dotted key），不写 Statsig 缓存；可用 `--config <文件>` 指向其他配置文件。原始值记录在内部备份 `config.remoteConnections`，`remove` / `restore` 按基线恢复。桌面端 webview 读取 `config.features.remote_connections` 判断 SSH / Remote 连接是否可用；CLI 的“未识别键”警告不影响桌面端读取。
+- 两项 Statsig 功能共用同一评估缓存，但分别记录自己的标记；不要改回各自重写整个评估的旧做法。
 - `apply --computer-use` 后，原生 helper、`notify`、`node_repl`/`SKY_CUA_NATIVE_PIPE*`、插件启用等由**原版 Codex 自己**在启动时装配，不是脚本修改安装包。
 
-如果任务不是“使用本仓库”，而是修改本仓库代码：先在仓库根目录运行 `npm test`。测试在隔离的临时 LevelDB 上覆盖组合启用、字节级幂等、分别关闭、精确恢复、原始缓存为空时的恢复后重启用、旧离线中文缓存升级与兼容入口；不得修改正在运行的 Codex 数据来跑测试（测试使用 `--no-env`）。
+如果任务不是“使用本仓库”，而是修改本仓库代码：先在仓库根目录运行 `npm test`。共 7 项隔离测试，覆盖组合启用、字节级幂等、分别关闭、精确恢复、原始缓存为空时的恢复后重启用、旧离线中文缓存升级与兼容入口，以及 `remote_connections` 的配置编辑、接管/恢复语义和 `config.toml` 快照；不得修改正在运行的 Codex 数据来跑测试（测试使用 `--no-env` 与临时 `--config`）。
 
 深入资料：
 
+- [SSH 远程连接开关：根因、配置项与恢复](docs/remote-connections.md)
 - [Computer Use 根因、GitHub issue 对照与本机验证](docs/computer-use-fix.md)
 - [旧版 CDP 汉化原理、Statsig 缓存格式与限制](docs/how-it-works.md)
 - [测试 tests/codex-local-features.test.mjs](tests/codex-local-features.test.mjs)
 
 ## 9. 已知边界
 
-- 使用内部 Statsig 缓存格式、门控 ID 与随包插件版本，升级、清缓存、换账号或官方远程评估覆盖后可能改变；版本不匹配时先停下核对。
+- 使用内部 Statsig 缓存格式、门控 ID、桌面端 `remote_connections` 配置键与随包插件版本，升级、清缓存、换账号或官方远程评估覆盖后可能改变；版本不匹配时先停下核对。
 - 离线写入需要缓存中已有 Statsig 评估条目，或已有本工具保存的内部基线。若原版在未登录/自定义 API 环境下正常启动后仍从未生成评估条目，管理器会拒绝猜测缓存键；此时如实报告并交给用户决定下一步，不要手工创建 LevelDB 条目。
-- 本机实测环境为未登录官方账号、第三方 Responses 兼容 provider；不绕过官方订阅、账号、授权或安全策略。官方登录环境的应用内 Browser、Chrome 原生扩展桥、Remote、Cloud 等不在本仓库范围。
+- 本机实测环境为未登录官方账号、第三方 Responses 兼容 provider；不绕过官方订阅、账号、授权或安全策略。`--remote-connections` 只管理桌面端读取的 `[features].remote_connections` 布尔开关（用于本机 `.ssh/config` 主机），官方登录环境的 Cloud、远程控制授权（remote control）、应用内 Browser、Chrome 原生扩展桥不在本仓库范围。
 - 官方未来若原生支持相关功能，以官方为准；本项目为非官方本地兼容工具，仅按 MIT 许可提供，不包含 OpenAI/Microsoft 源码或授权材料。
