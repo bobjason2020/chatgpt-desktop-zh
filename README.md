@@ -11,13 +11,27 @@
 **全部启用（汉化 + Computer Use + SSH 远程连接）：**
 
 ```text
-请先阅读并严格按 https://github.com/bobjason2020/chatgpt-desktop-zh 的 README「Agent 执行手册」操作，为我的 Windows 版 Codex 同时启用「汉化 + Computer Use + SSH 远程连接」三项功能，先核对版本与前置条件、保留备份，完成后验证并汇报如何恢复。
+请先阅读并严格按以下 README「Agent 执行手册」操作：
+https://github.com/bobjason2020/chatgpt-desktop-zh
+
+为我的 Windows 版 Codex 同时启用三项功能：
+汉化、Computer Use、SSH 远程连接。
+先核对版本与前置条件、保留备份，完成后验证并汇报如何恢复。
 ```
 
 **按需启用（由 agent 发 Question 让我勾选）：**
 
 ```text
-请先阅读并严格按 https://github.com/bobjason2020/chatgpt-desktop-zh 的 README「Agent 执行手册」操作，为我的 Windows 版 Codex 配置本地增强。如果我在本提示词里已经明确指定了要启用哪些功能，就直接按我指定的执行，不要提问；否则请先使用 Question 工具向我提问，让我勾选（可多选）需要启用哪些功能：汉化、Computer Use、SSH 远程连接。按我勾选的结果执行，先核对版本与前置条件、保留备份，完成后验证并汇报如何恢复。
+请先阅读并严格按以下 README「Agent 执行手册」操作：
+https://github.com/bobjason2020/chatgpt-desktop-zh
+
+为我的 Windows 版 Codex 配置本地增强。
+如果我在本提示词里已经明确指定了要启用哪些功能，
+就直接按我指定的执行，不要提问；
+否则请先使用 Question 工具向我提问，
+让我勾选（可多选）需要启用哪些功能：
+汉化、Computer Use、SSH 远程连接。
+按我勾选的结果执行，先核对版本与前置条件、保留备份，完成后验证并汇报如何恢复。
 ```
 
 两点提醒：
