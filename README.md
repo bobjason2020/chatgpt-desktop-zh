@@ -6,10 +6,22 @@
 
 ## 给使用 Agent 的人
 
-把下面这句发给你的 agent，并把【】里的选项改成你要的（不写清楚时，agent 应先问你）：
+直接复制下面任意一句发给你的 agent。第一条两项都启用；后面两条分别只启用其中一项：
 
 ```text
-请先阅读并严格按 https://github.com/bobjason2020/chatgpt-desktop-zh 的 README「Agent 执行手册」操作，为我的 Windows 版 Codex 应用可选本地增强（我选择【汉化 + Computer Use / 仅汉化 / 仅 Computer Use】），先核对版本与前置条件、保留备份，完成后验证并汇报如何恢复。
+请先阅读并严格按 https://github.com/bobjason2020/chatgpt-desktop-zh 的 README「Agent 执行手册」操作，为我的 Windows 版 Codex 同时启用「汉化 + Computer Use」，先核对版本与前置条件、保留备份，完成后验证并汇报如何恢复。
+```
+
+只要中文界面：
+
+```text
+请先阅读并严格按 https://github.com/bobjason2020/chatgpt-desktop-zh 的 README「Agent 执行手册」操作，为我的 Windows 版 Codex 只启用「汉化」，先核对版本与前置条件、保留备份，完成后验证并汇报如何恢复。
+```
+
+只要 Computer Use：
+
+```text
+请先阅读并严格按 https://github.com/bobjason2020/chatgpt-desktop-zh 的 README「Agent 执行手册」操作，为我的 Windows 版 Codex 只启用「Computer Use」，先核对版本与前置条件、保留备份，完成后验证并汇报如何恢复。
 ```
 
 两点提醒：
