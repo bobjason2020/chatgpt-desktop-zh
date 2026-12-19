@@ -6,32 +6,21 @@
 
 ## 给使用 Agent 的人
 
-直接复制下面任意一句发给你的 agent。第一条三项全部启用；第二条会让 agent 先用 Question 向你提问并让你勾选（可多选）需要的功能，若你已在提示词里明确写出要启用哪些功能，则直接按你写的执行、不再提问。
+直接复制下面任意一句发给你的 agent。两条提示词都很短；是否提问、可选项、验证与恢复汇报等规则都写在下方《Agent 执行手册》里。
 
 **全部启用（汉化 + Computer Use + SSH 远程连接）：**
 
 ```text
-请先阅读并严格按以下 README「Agent 执行手册」操作：
-https://github.com/bobjason2020/chatgpt-desktop-zh
-
-为我的 Windows 版 Codex 同时启用三项功能：
+请按以下 README「Agent 执行手册」操作，为我的 Windows 版 Codex 启用全部功能：
 汉化、Computer Use、SSH 远程连接。
-先核对版本与前置条件、保留备份，完成后验证并汇报如何恢复。
+https://github.com/bobjason2020/chatgpt-desktop-zh
 ```
 
-**按需启用（由 agent 发 Question 让我勾选）：**
+**按需启用（Agent 会按执行手册用 Question 让你勾选）：**
 
 ```text
-请先阅读并严格按以下 README「Agent 执行手册」操作：
+请按以下 README「Agent 执行手册」操作，为我的 Windows 版 Codex 配置本地增强。
 https://github.com/bobjason2020/chatgpt-desktop-zh
-
-为我的 Windows 版 Codex 配置本地增强。
-如果我在本提示词里已经明确指定了要启用哪些功能，
-就直接按我指定的执行，不要提问；
-否则请先使用 Question 工具向我提问，
-让我勾选（可多选）需要启用哪些功能：
-汉化、Computer Use、SSH 远程连接。
-按我勾选的结果执行，先核对版本与前置条件、保留备份，完成后验证并汇报如何恢复。
 ```
 
 两点提醒：
@@ -77,7 +66,7 @@ https://github.com/bobjason2020/chatgpt-desktop-zh
 | 只检查状态 | `status` |
 | 想重新启用其中一项 | 再运行对应 `apply`，不会关闭其他项 |
 
-`apply` 是**增量启用**。若用户已在提示词或对话中明确指定要启用哪些功能，直接按上表映射执行，不要重复提问。若用户没有明确指定，不要默认全开，也不要替用户猜：使用提问 / `Question` 工具向用户提问，提供「汉化」「Computer Use」「SSH 远程连接」三个可多选选项，等用户勾选后再执行。
+`apply` 是**增量启用**。若用户已在提示词或对话中明确指定要启用哪些功能（例如“只要汉化”或“启用 Computer Use 和 SSH 远程连接”），直接按上表映射执行，不要重复提问。若用户没有明确指定，不要默认全开，也不要替用户猜：必须使用提问 / `Question` 工具向用户提问，提供「汉化」「Computer Use」「SSH 远程连接」三个可多选选项，等用户勾选后再执行。执行前后均按本手册完成预检、备份、验证与恢复说明汇报。
 
 若用户是来“修复无法使用 Computer Use”，且未要求关闭中文，通常目标是 `apply --computer-use`（保留已有汉化）。若用户反馈 Codex 的 SSH 远程会话能连上但不能发消息、提示 Remote connections are disabled，通常目标是 `apply --remote-connections`。
 
