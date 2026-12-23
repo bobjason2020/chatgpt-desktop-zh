@@ -8,6 +8,8 @@
 //   --computer-use        native Windows Computer Use gates + user environment flag
 //   --browser-use         offline-safe fallback for Browser plugin extension discovery
 //                         (patches the cached browser-service.mjs, reversible)
+//   --reasoning-efforts   [desktop] reasoning-effort controls in config.toml
+//                         (enabled-reasoning-efforts incl. max + Ultra slider)
 //   --remote-connections  desktop SSH/Remote connections switch in config.toml
 //                         ([features].remote_connections = true)
 //
@@ -18,7 +20,8 @@
 //
 // Tested with OpenAI.Codex 26.1215.4371.0 x64 (Statsig features),
 // 26.1215.5372.0 x64 (remote_connections switch) and 26.1218.5643.0 x64
-// (browser-use, Browser plugin 26.1218.42203). See README.md.
+// (browser-use, Browser plugin 26.1218.42203; reasoning-efforts desktop
+// settings). See README.md.
 
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
@@ -31,6 +34,7 @@ export const FEATURES = Object.freeze({
   ZH: 'zh',
   COMPUTER_USE: 'computer-use',
   BROWSER_USE: 'browser-use',
+  REASONING_EFFORTS: 'reasoning-efforts',
   REMOTE_CONNECTIONS: 'remote-connections',
 });
 
@@ -49,6 +53,20 @@ export const BROWSER = Object.freeze({
 export const CONFIG = Object.freeze({
   REMOTE_TABLE: 'features',
   REMOTE_KEY: 'remote_connections',
+  DESKTOP_TABLE: 'desktop',
+  ENABLED_EFFORTS_KEY: 'enabled-reasoning-efforts',
+  SHOW_ULTRA_KEY: 'show-ultra-in-model-picker-slider',
+});
+
+// Desktop-only model-control settings. The stock default for
+// enabled-reasoning-efforts is ["low","medium","high","xhigh","ultra","persistent"]
+// (no "max") and show-ultra-in-model-picker-slider defaults to false. This
+// profile mirrors the verified local config: add "max", keep "ultra", and turn
+// the slider flag on. Only levels supported by the selected model are shown.
+export const REASONING = Object.freeze({
+  VALID_EFFORTS: Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']),
+  ENABLED_EFFORTS: Object.freeze(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']),
+  SHOW_ULTRA: true,
 });
 
 export const CACHE = Object.freeze({
@@ -162,24 +180,27 @@ const HELP = `Codex 桌面端可选本地增强（Windows）
   node tools/codex-local-features.mjs apply  --zh
   node tools/codex-local-features.mjs apply  --computer-use
   node tools/codex-local-features.mjs apply  --browser-use
+  node tools/codex-local-features.mjs apply  --reasoning-efforts
   node tools/codex-local-features.mjs apply  --remote-connections
-  node tools/codex-local-features.mjs apply  --zh --computer-use --browser-use --remote-connections
+  node tools/codex-local-features.mjs apply  --zh --computer-use --browser-use --reasoning-efforts --remote-connections
   node tools/codex-local-features.mjs remove --zh
   node tools/codex-local-features.mjs remove --computer-use
   node tools/codex-local-features.mjs remove --browser-use
+  node tools/codex-local-features.mjs remove --reasoning-efforts
   node tools/codex-local-features.mjs remove --remote-connections
   node tools/codex-local-features.mjs restore
 
 说明：
   apply   启用指定功能；不关闭其他已启用的本地功能。可同时给多个开关。
-  remove  只关闭指定功能；其他项保持原状。--remote-connections 会恢复该配置项在首次由本工具接管前的值。
-  restore 关闭全部本地增强，并恢复首次修改前的原始评估缓存、用户环境变量、Browser 插件缓存与 remote_connections 配置。
+  remove  只关闭指定功能；其他项保持原状。--remote-connections / --reasoning-efforts 会恢复对应配置项在首次由本工具接管前的值。
+  restore 关闭全部本地增强，并恢复首次修改前的原始评估缓存、用户环境变量、Browser 插件缓存与 config.toml 配置。
   status  查看本地覆盖、原始备份及有效状态（也需要先退出 Codex）。
 
 功能：
   --zh                  原版内置简体中文界面（Statsig 缓存）
   --computer-use        Windows 原生 Computer Use 门控及用户环境变量
   --browser-use         Edge/Chrome 扩展网页接管离线兜底（可逆修补 Browser 插件缓存）
+  --reasoning-efforts   config.toml 中 [desktop] 的思考强度选项：列出 low..max 与 ultra，并显示 Ultra 滑块
   --remote-connections  config.toml 中的 [features].remote_connections = true（SSH / Remote 连接开关）
 
 运行前必须从托盘/任务栏完全退出 Codex。脚本只改当前用户的 Codex 应用缓存与配置，
@@ -203,6 +224,7 @@ export function parseCli(argv) {
     if (arg === '--zh') opts.features.add(FEATURES.ZH);
     else if (arg === '--computer-use') opts.features.add(FEATURES.COMPUTER_USE);
     else if (arg === '--browser-use' || arg === '--browser') opts.features.add(FEATURES.BROWSER_USE);
+    else if (arg === '--reasoning-efforts' || arg === '--reasoning') opts.features.add(FEATURES.REASONING_EFFORTS);
     else if (arg === '--remote-connections') opts.features.add(FEATURES.REMOTE_CONNECTIONS);
     else if (arg === '--no-env') opts.manageEnv = false;
     else if (['--db', '--level-module', '--backup-dir', '--cache-key', '--config', '--browser-service'].includes(arg)) {
@@ -560,21 +582,327 @@ export function setRemoteConnectionsConfig(raw, value) {
   return out;
 }
 
+// ---- Codex config.toml: [desktop] reasoning-effort controls ------------------
+// Two hidden desktop settings control which reasoning efforts model controls
+// offer:
+//   [desktop]
+//   enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
+//   show-ultra-in-model-picker-slider = true
+// Stock defaults omit "max" from enabled-reasoning-efforts and keep Ultra off
+// the model picker slider. The schema accepts "none" ... "persistent"; the
+// local profile below mirrors the verified setup on this machine.
+function sameStringArray(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  return a.every((value, index) => value === b[index]);
+}
+function formatTomlStringArray(values) {
+  return '[' + values.map(value => JSON.stringify(value)).join(', ') + ']';
+}
+function findTomlCommentIndex(text) {
+  let quote = null;
+  let escape = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote === '"') {
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') quote = null;
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '#') return i;
+  }
+  return -1;
+}
+function stripTomlTrailingComment(text) {
+  const index = findTomlCommentIndex(text);
+  return index < 0 ? text : text.slice(0, index);
+}
+
+/** Parse a TOML array whose items are all basic or literal strings. */
+export function parseTomlStringArray(rawValue) {
+  const text = String(rawValue);
+  let i = 0;
+  const n = text.length;
+  const skipIgnored = () => {
+    while (i < n) {
+      const ch = text[i];
+      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') { i++; continue; }
+      if (ch === '#') {
+        while (i < n && text[i] !== '\n') i++;
+        continue;
+      }
+      break;
+    }
+  };
+  skipIgnored();
+  if (text[i] !== '[') throw new Error('不是 TOML 字符串数组');
+  i++;
+  const result = [];
+  for (;;) {
+    skipIgnored();
+    if (i >= n) throw new Error('TOML 字符串数组未闭合');
+    if (text[i] === ']') { i++; break; }
+    let value = '';
+    if (text[i] === '"') {
+      i++;
+      let closed = false;
+      while (i < n) {
+        const ch = text[i++];
+        if (ch === '"') { closed = true; break; }
+        if (ch === '\\') {
+          if (i >= n) break;
+          const esc = text[i++];
+          const simple = { b: '\b', t: '\t', n: '\n', f: '\f', r: '\r', '"': '"', '\\': '\\' };
+          if (Object.hasOwn(simple, esc)) value += simple[esc];
+          else if (esc === 'u' || esc === 'U') {
+            const len = esc === 'u' ? 4 : 8;
+            const hex = text.slice(i, i + len);
+            if (hex.length !== len || !/^[0-9a-fA-F]+$/.test(hex)) throw new Error('TOML 字符串转义无效');
+            value += String.fromCodePoint(parseInt(hex, 16));
+            i += len;
+          } else throw new Error('TOML 字符串转义无效');
+        } else value += ch;
+      }
+      if (!closed) throw new Error('TOML 字符串数组未闭合');
+    } else if (text[i] === "'") {
+      i++;
+      const end = text.indexOf("'", i);
+      if (end < 0) throw new Error('TOML 字符串数组未闭合');
+      value = text.slice(i, end);
+      i = end + 1;
+    } else {
+      throw new Error('TOML 数组只能包含字符串');
+    }
+    result.push(value);
+    skipIgnored();
+    if (text[i] === ',') { i++; continue; }
+    if (text[i] === ']') { i++; break; }
+    throw new Error('TOML 字符串数组格式无效');
+  }
+  skipIgnored();
+  if (i !== n) throw new Error('TOML 字符串数组后存在多余内容');
+  return result;
+}
+function tomlArrayClosed(text) {
+  let depth = 0;
+  let quote = null;
+  let escape = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote === '"') {
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') quote = null;
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
+    } else if (ch === '#') {
+      while (i < text.length && text[i] !== '\n') i++;
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '[') depth++;
+    else if (ch === ']') {
+      depth--;
+      if (depth === 0) return true;
+      if (depth < 0) throw new Error('TOML 数组括号不匹配');
+    }
+  }
+  return false;
+}
+function collectDesktopArrayValue(lines, startLine, firstSegment, displayKey) {
+  if (!firstSegment.trimStart().startsWith('[')) {
+    throw new Error(`配置项 ${displayKey} 的值不是字符串数组，无法安全自动编辑`);
+  }
+  let combined = firstSegment;
+  let endLine = startLine;
+  while (!tomlArrayClosed(combined)) {
+    if (endLine + 1 >= lines.length) throw new Error(`配置项 ${displayKey} 的数组未闭合，无法安全自动编辑`);
+    endLine++;
+    combined += '\n' + stripLineEnding(lines[endLine]);
+  }
+  let value;
+  try { value = parseTomlStringArray(combined); }
+  catch (error) {
+    throw new Error(`配置项 ${displayKey} 的值不是可识别的 TOML 字符串数组（${error.message}），无法安全自动编辑`);
+  }
+  return { endLine, value };
+}
+function analyzeDesktopConfig(raw) {
+  const text = raw ?? '';
+  const lines = text.split('\n');
+  let table = null;
+  const hits = { enabledReasoningEfforts: null, showUltraInModelPickerSlider: null };
+  let desktopHeader = -1;
+  let desktopCount = 0;
+  let hasInlineDesktop = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = stripLineEnding(lines[i]);
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const header = parseTomlTableHeader(line);
+    if (header) {
+      if (header.array) table = '[[' + header.name + ']]';
+      else {
+        if (header.name === CONFIG.DESKTOP_TABLE) {
+          desktopCount++;
+          if (desktopHeader < 0) desktopHeader = i;
+        }
+        table = header.name;
+      }
+      continue;
+    }
+    if (table && table.startsWith('[[')) continue;
+    const eq = findUnquotedEquals(line);
+    if (eq < 0) continue;
+    const key = normalizeTomlKeyPath(line.slice(0, eq));
+    const val = line.slice(eq + 1).trim();
+    if (table === null && key === CONFIG.DESKTOP_TABLE && val.startsWith('{')) hasInlineDesktop = true;
+    let name = null;
+    let kind = null;
+    if (table === CONFIG.DESKTOP_TABLE && key === CONFIG.ENABLED_EFFORTS_KEY) { name = 'enabledReasoningEfforts'; kind = 'desktop-table'; }
+    else if (table === CONFIG.DESKTOP_TABLE && key === CONFIG.SHOW_ULTRA_KEY) { name = 'showUltraInModelPickerSlider'; kind = 'desktop-table'; }
+    else if (table === null && key === CONFIG.DESKTOP_TABLE + '.' + CONFIG.ENABLED_EFFORTS_KEY) { name = 'enabledReasoningEfforts'; kind = 'dotted-root'; }
+    else if (table === null && key === CONFIG.DESKTOP_TABLE + '.' + CONFIG.SHOW_ULTRA_KEY) { name = 'showUltraInModelPickerSlider'; kind = 'dotted-root'; }
+    if (!name) continue;
+    if (hits[name]) {
+      const targetKey = name === 'enabledReasoningEfforts' ? CONFIG.ENABLED_EFFORTS_KEY : CONFIG.SHOW_ULTRA_KEY;
+      throw new Error(`配置项 ${CONFIG.DESKTOP_TABLE}.${targetKey} 出现多次，无法安全自动编辑`);
+    }
+    if (name === 'enabledReasoningEfforts') {
+      const collected = collectDesktopArrayValue(lines, i, line.slice(eq + 1), `${CONFIG.DESKTOP_TABLE}.${CONFIG.ENABLED_EFFORTS_KEY}`);
+      hits.enabledReasoningEfforts = { startLine: i, endLine: collected.endLine, kind, value: collected.value };
+      i = collected.endLine;
+    } else {
+      const code = stripTomlTrailingComment(line.slice(eq + 1)).trim();
+      const vm = code.match(/^(true|false)$/);
+      if (!vm) throw new Error(`配置项 ${key} 的值不是布尔 true/false，无法安全自动编辑`);
+      hits.showUltraInModelPickerSlider = { startLine: i, endLine: i, kind, value: vm[1] === 'true' };
+    }
+  }
+  if (desktopCount > 1) throw new Error('[desktop] 表在配置文件中重复，无法安全自动编辑');
+  return { hits, desktopHeader, desktopCount, hasInlineDesktop };
+}
+
+/** Read [desktop] reasoning-effort keys from config.toml text without modifying it. */
+export function parseReasoningEffortsConfig(raw) {
+  const { hits, desktopHeader, hasInlineDesktop } = analyzeDesktopConfig(raw ?? '');
+  const describe = hit => hit
+    ? { exists: true, value: Array.isArray(hit.value) ? [...hit.value] : hit.value, kind: hit.kind }
+    : { exists: false, value: null, kind: null };
+  return {
+    enabledReasoningEfforts: describe(hits.enabledReasoningEfforts),
+    showUltraInModelPickerSlider: describe(hits.showUltraInModelPickerSlider),
+    desktopHeader,
+    hasInlineDesktop,
+  };
+}
+
+function rewriteTomlValueLine(lines, hit, formattedValue) {
+  const firstOriginal = lines[hit.startLine];
+  const cr = firstOriginal.endsWith('\r') ? '\r' : '';
+  const first = stripLineEnding(firstOriginal);
+  const eq = findUnquotedEquals(first);
+  if (eq < 0) throw new Error('无法定位配置项等号');
+  const before = first.slice(0, eq + 1);
+  const lead = (first.slice(eq + 1).match(/^[ \t]*/) || [''])[0];
+  const last = stripLineEnding(lines[hit.endLine]);
+  const commentIndex = findTomlCommentIndex(last);
+  const comment = commentIndex >= 0 ? last.slice(commentIndex) : '';
+  lines.splice(hit.startLine, hit.endLine - hit.startLine + 1, `${before}${lead}${formattedValue}${comment ? ' ' + comment : ''}${cr}`);
+}
+function setSingleDesktopKey(text, key, value) {
+  const enabledKey = key === 'enabledReasoningEfforts';
+  const tomlKey = enabledKey ? CONFIG.ENABLED_EFFORTS_KEY : CONFIG.SHOW_ULTRA_KEY;
+  const displayKey = `${CONFIG.DESKTOP_TABLE}.${tomlKey}`;
+  let normalized;
+  if (enabledKey) {
+    if (value === null) normalized = null;
+    else if (Array.isArray(value) && value.every(item => typeof item === 'string' && REASONING.VALID_EFFORTS.includes(item))) normalized = [...value];
+    else throw new Error(`无效的思考强度列表：${JSON.stringify(value)}`);
+  } else {
+    if (value === null || typeof value === 'boolean') normalized = value;
+    else throw new Error('show-ultra-in-model-picker-slider 必须是布尔值');
+  }
+  const analysis = analyzeDesktopConfig(text);
+  const hit = analysis.hits[key];
+  const lines = text.split('\n');
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const cr = eol === '\r\n' ? '\r' : '';
+  const formatted = enabledKey ? (normalized === null ? '' : formatTomlStringArray(normalized)) : (normalized === null ? '' : normalized ? 'true' : 'false');
+  if (hit) {
+    const already = enabledKey ? sameStringArray(hit.value, normalized) : hit.value === normalized;
+    if (already) return text;
+    if (normalized === null) {
+      lines.splice(hit.startLine, hit.endLine - hit.startLine + 1);
+      return lines.join('\n');
+    }
+    rewriteTomlValueLine(lines, hit, formatted);
+    return lines.join('\n');
+  }
+  if (normalized === null) return text;
+  if (analysis.hasInlineDesktop) throw new Error('配置使用了内联表 desktop = { ... }，请改为 [desktop] 表后再试');
+  if (analysis.desktopHeader >= 0) {
+    let j = analysis.desktopHeader + 1;
+    while (j < lines.length && !parseTomlTableHeader(lines[j])) j++;
+    let insertPos = j;
+    while (insertPos > analysis.desktopHeader + 1 && stripLineEnding(lines[insertPos - 1]).trim() === '') insertPos--;
+    lines.splice(insertPos, 0, `${tomlKey} = ${formatted}${cr}`);
+    return lines.join('\n');
+  }
+  let out = text;
+  if (out.length && !out.endsWith('\n')) out += eol;
+  if (out.length && !out.endsWith(eol + eol)) out += eol;
+  out += `[${CONFIG.DESKTOP_TABLE}]${eol}${tomlKey} = ${formatted}${eol}`;
+  return out;
+}
+function removeEmptyDesktopTable(text) {
+  const analysis = analyzeDesktopConfig(text);
+  if (analysis.desktopHeader < 0 || analysis.desktopCount !== 1) return text;
+  const lines = text.split('\n');
+  let end = analysis.desktopHeader + 1;
+  while (end < lines.length && !parseTomlTableHeader(lines[end])) {
+    const trimmed = stripLineEnding(lines[end]).trim();
+    if (trimmed && !trimmed.startsWith('#')) return text;
+    end++;
+  }
+  lines.splice(analysis.desktopHeader, end - analysis.desktopHeader);
+  return lines.join('\n');
+}
+
+/**
+ * Return config.toml text with the [desktop] reasoning-effort keys updated.
+ * `desired` maps 'enabledReasoningEfforts' (string[] | null) and/or
+ * 'showUltraInModelPickerSlider' (boolean | null) to their new values; null
+ * deletes the key. Keys absent from `desired` are left untouched.
+ */
+export function setReasoningEffortsConfig(raw, desired, options = {}) {
+  let text = raw ?? '';
+  for (const key of ['enabledReasoningEfforts', 'showUltraInModelPickerSlider']) {
+    if (!Object.prototype.hasOwnProperty.call(desired || {}, key)) continue;
+    const value = desired[key];
+    if (value === undefined) continue;
+    text = setSingleDesktopKey(text, key, value);
+  }
+  if (options.removeEmptyDesktopTable) text = removeEmptyDesktopTable(text);
+  return text;
+}
+
 function featureLabels(set) {
   const labels = {
     [FEATURES.ZH]: '汉化',
     [FEATURES.COMPUTER_USE]: 'Computer Use',
     [FEATURES.BROWSER_USE]: 'Edge 浏览器接管',
+    [FEATURES.REASONING_EFFORTS]: '思考强度选项',
     [FEATURES.REMOTE_CONNECTIONS]: 'SSH 远程连接',
   };
   return [...set].map(x => labels[x] || x);
 }
-function describeState(evaluation, remoteConnections = { enabled: false, source: 'none' }, browserUse = { enabled: false, source: 'none' }) {
+function describeState(evaluation, remoteConnections = { enabled: false, source: 'none' }, browserUse = { enabled: false, source: 'none' }, reasoningEfforts = { enabled: false, source: 'none' }) {
   if (!evaluation) {
     return {
       zh: { enabled: false, source: 'none' },
       computerUse: { enabled: false, source: 'none' },
       browserUse,
+      reasoningEfforts,
       remoteConnections,
     };
   }
@@ -584,6 +912,7 @@ function describeState(evaluation, remoteConnections = { enabled: false, source:
     zh: { enabled: zhEnabled, source: isZhOverride(evaluation) ? 'local-override' : zhEnabled ? 'original-cache' : 'none' },
     computerUse: { enabled: cuEnabled, source: isCuOverride(evaluation) ? 'local-override' : cuEnabled ? 'original-cache' : 'none' },
     browserUse,
+    reasoningEfforts,
     remoteConnections,
   };
 }
@@ -593,7 +922,7 @@ export async function run(argv, io = console) {
   try { opts = parseCli(argv); } catch (error) { io.error(error.message + '\n'); io.error(HELP); return 2; }
   if (opts.command === 'help' || ['--help', '-h'].includes(opts.command)) { io.log(HELP); return 0; }
   if (!['status', 'apply', 'remove', 'restore'].includes(opts.command)) { io.error(`未知命令：${opts.command}\n`); io.error(HELP); return 2; }
-  const switchHint = '--zh、--computer-use、--browser-use 或 --remote-connections';
+  const switchHint = '--zh、--computer-use、--browser-use、--reasoning-efforts 或 --remote-connections';
   if (opts.command === 'apply' && opts.features.size === 0) { io.error(`apply 至少指定 ${switchHint}。\n`); return 2; }
   if (opts.command === 'remove' && opts.features.size === 0) { io.error(`remove 至少指定 ${switchHint}。\n`); return 2; }
   if (opts.command === 'restore' && opts.features.size > 0) { io.error('restore 不接受功能开关；直接运行 restore 即可。\n'); return 2; }
@@ -714,7 +1043,8 @@ export async function run(argv, io = console) {
       baselineEvaluation = parseEvaluation(baselineEnvelope);
     }
 
-    // Read the user's Codex config for the desktop-only remote_connections switch.
+    // Read the user's Codex config for the desktop-only settings (remote_connections,
+    // reasoning-effort controls).
     let configRaw = null;
     let configExists = false;
     try {
@@ -725,6 +1055,9 @@ export async function run(argv, io = console) {
     } catch (error) { io.error(`无法读取 Codex 配置 ${configPath}：${error.message}`); return 1; }
     let currentRc;
     try { currentRc = parseRemoteConnectionsConfig(configRaw ?? ''); }
+    catch (error) { io.error(`无法解析 Codex 配置 ${configPath}：${error.message}`); return 1; }
+    let currentRe;
+    try { currentRe = parseReasoningEffortsConfig(configRaw ?? ''); }
     catch (error) { io.error(`无法解析 Codex 配置 ${configPath}：${error.message}`); return 1; }
 
     const currentEvaluation = current?.evaluation || null;
@@ -742,6 +1075,46 @@ export async function run(argv, io = console) {
     const rcOriginalTrue = !!(rcBaseline && rcBaseline.existed && rcBaseline.value === true);
     if (rcBaseline && rcEnabled && !rcOriginalTrue) managed.add(FEATURES.REMOTE_CONNECTIONS);
     const rcSource = !rcEnabled ? 'none' : rcBaseline && !rcOriginalTrue ? 'local-override' : 'config';
+
+    // Saved baseline for [desktop] reasoning-effort keys (only keys this tool changed).
+    const savedRe = savedBackup?.config?.reasoningEfforts;
+    const reBaseline = { enabledReasoningEfforts: null, showUltraInModelPickerSlider: null, tableCreated: false };
+    if (savedRe != null) {
+      if (typeof savedRe !== 'object' || Array.isArray(savedRe)) throw new Error('本地备份中的 reasoningEfforts 基线无效');
+      const savedEnabled = savedRe.enabledReasoningEfforts;
+      if (savedEnabled != null) {
+        if (typeof savedEnabled !== 'object' || typeof savedEnabled.existed !== 'boolean') throw new Error('本地备份中的 enabledReasoningEfforts 基线无效');
+        if (savedEnabled.existed && (!Array.isArray(savedEnabled.value) || !savedEnabled.value.every(item => typeof item === 'string'))) throw new Error('本地备份中的 enabledReasoningEfforts 基线无效');
+        reBaseline.enabledReasoningEfforts = { existed: savedEnabled.existed, value: savedEnabled.existed ? [...savedEnabled.value] : null };
+      }
+      const savedUltra = savedRe.showUltraInModelPickerSlider;
+      if (savedUltra != null) {
+        if (typeof savedUltra !== 'object' || typeof savedUltra.existed !== 'boolean') throw new Error('本地备份中的 showUltraInModelPickerSlider 基线无效');
+        if (savedUltra.existed && typeof savedUltra.value !== 'boolean') throw new Error('本地备份中的 showUltraInModelPickerSlider 基线无效');
+        reBaseline.showUltraInModelPickerSlider = { existed: savedUltra.existed, value: savedUltra.existed ? savedUltra.value : null };
+      }
+      if (savedRe.tableCreated === true) reBaseline.tableCreated = true;
+    }
+    const enabledEffortTarget = [...REASONING.ENABLED_EFFORTS];
+    const enabledEffortCurrent = currentRe.enabledReasoningEfforts.exists ? [...currentRe.enabledReasoningEfforts.value] : null;
+    const showUltraCurrent = currentRe.showUltraInModelPickerSlider.exists ? currentRe.showUltraInModelPickerSlider.value : null;
+    const enabledEffortIsTarget = sameStringArray(enabledEffortCurrent, enabledEffortTarget);
+    const showUltraIsTarget = showUltraCurrent === REASONING.SHOW_ULTRA;
+    const reasoningEffortsActive = enabledEffortIsTarget && showUltraIsTarget;
+    const reasoningOverridden = !!(
+      (reBaseline.enabledReasoningEfforts && enabledEffortIsTarget)
+      || (reBaseline.showUltraInModelPickerSlider && showUltraIsTarget)
+    );
+    if (reasoningOverridden) managed.add(FEATURES.REASONING_EFFORTS);
+    const reasoningSource = reasoningOverridden ? 'local-override' : reasoningEffortsActive ? 'config' : 'none';
+    const reasoningState = {
+      enabled: reasoningEffortsActive,
+      source: reasoningSource,
+      configPath,
+      enabledReasoningEfforts: { present: currentRe.enabledReasoningEfforts.exists, value: enabledEffortCurrent },
+      showUltraInModelPickerSlider: { present: currentRe.showUltraInModelPickerSlider.exists, value: showUltraCurrent },
+    };
+
     const state = describeState(currentEvaluation, {
       enabled: rcEnabled,
       source: rcSource,
@@ -751,7 +1124,7 @@ export async function run(argv, io = console) {
     }, {
       enabled: browserPatched,
       source: browserPatched ? 'local-override' : 'none',
-    });
+    }, reasoningState);
 
     if (opts.command === 'status') {
       io.log(JSON.stringify({
@@ -766,6 +1139,10 @@ export async function run(argv, io = console) {
           path: configPath,
           exists: configExists,
           remoteConnections: { present: currentRc.exists, value: currentRc.exists ? currentRc.value : null },
+          reasoningEfforts: {
+            enabledReasoningEfforts: { present: currentRe.enabledReasoningEfforts.exists, value: enabledEffortCurrent },
+            showUltraInModelPickerSlider: { present: currentRe.showUltraInModelPickerSlider.exists, value: showUltraCurrent },
+          },
         },
         browserService: {
           path: browserServicePath,
@@ -806,10 +1183,10 @@ export async function run(argv, io = console) {
     }
     const browserNeedsWrite = browserNewRaw !== null;
 
-    // The Statsig cache only carries zh and computer-use. remote-connections
-    // lives in config.toml and browser-use lives in the cached Browser plugin
-    // script; both are handled separately below.
-    const evalFeatures = new Set([...desired].filter(f => f !== FEATURES.REMOTE_CONNECTIONS && f !== FEATURES.BROWSER_USE));
+    // The Statsig cache only carries zh and computer-use. remote-connections and
+    // reasoning-efforts live in config.toml and browser-use lives in the cached
+    // Browser plugin script; all of them are handled separately below.
+    const evalFeatures = new Set([...desired].filter(f => f !== FEATURES.REMOTE_CONNECTIONS && f !== FEATURES.REASONING_EFFORTS && f !== FEATURES.BROWSER_USE));
     const desiredMaterialized = [...evalFeatures].every(f => f === FEATURES.ZH
       ? isZhOverride(currentEvaluation) && isZhEffectivelyEnabled(currentEvaluation)
       : isCuOverride(currentEvaluation) && isCuEffectivelyEnabled(currentEvaluation));
@@ -836,6 +1213,51 @@ export async function run(argv, io = console) {
     }
     const rcNeedsWrite = rcTarget !== null;
 
+    // Target config actions for [desktop] reasoning-effort controls. Keys are
+    // only baselined when this tool actually has to change them; an original
+    // value that already matches the target is left untouched by remove/restore.
+    const reChanges = {};
+    let reRecordBaseline = null;
+    const reKeySpecs = [
+      {
+        key: 'enabledReasoningEfforts',
+        current: enabledEffortCurrent,
+        target: enabledEffortTarget,
+        same: (a, b) => (a === null || b === null ? a === b : sameStringArray(a, b)),
+      },
+      {
+        key: 'showUltraInModelPickerSlider',
+        current: showUltraCurrent,
+        target: REASONING.SHOW_ULTRA,
+        same: (a, b) => a === b,
+      },
+    ];
+    if (desired.has(FEATURES.REASONING_EFFORTS)) {
+      for (const spec of reKeySpecs) {
+        const base = reBaseline[spec.key];
+        if (base) {
+          if (!spec.same(spec.current, spec.target)) reChanges[spec.key] = spec.target;
+        } else if (!spec.same(spec.current, spec.target)) {
+          reRecordBaseline ||= {};
+          reRecordBaseline[spec.key] = {
+            existed: spec.current !== null,
+            value: spec.current === null ? null : Array.isArray(spec.current) ? [...spec.current] : spec.current,
+          };
+          reChanges[spec.key] = spec.target;
+        }
+      }
+      if (reRecordBaseline && currentRe.desktopHeader < 0) reRecordBaseline.tableCreated = true;
+    } else {
+      for (const spec of reKeySpecs) {
+        const base = reBaseline[spec.key];
+        if (!base) continue;
+        const already = base.existed ? spec.same(spec.current, base.value) : spec.current === null;
+        if (!already) reChanges[spec.key] = base.existed ? base.value : null;
+      }
+    }
+    const reNeedsWrite = Object.keys(reChanges).length > 0;
+    const reRemoveEmptyDesktopTable = !desired.has(FEATURES.REASONING_EFFORTS) && reBaseline.tableCreated === true;
+
     const envName = CACHE.ENV_NAME;
     const baselineEnv = savedBackup
       ? (savedBackup.env && Object.hasOwn(savedBackup.env, envName) ? savedBackup.env[envName] : null)
@@ -854,8 +1276,9 @@ export async function run(argv, io = console) {
     const envNeedsChange = opts.manageEnv && envRelevant && desiredEnv !== currentEnv;
     const backupNeedsEnv = opts.manageEnv && desired.has(FEATURES.COMPUTER_USE) && savedBackup && !(savedBackup.env && Object.hasOwn(savedBackup.env, envName));
     const backupNeedsRc = rcRecordBaseline !== null;
+    const backupNeedsRe = reRecordBaseline !== null;
 
-    if (!evalNeedsChange && !rcNeedsWrite && !envNeedsChange && !backupNeedsEnv && !backupNeedsRc && !browserNeedsWrite) {
+    if (!evalNeedsChange && !rcNeedsWrite && !reNeedsWrite && !envNeedsChange && !backupNeedsEnv && !backupNeedsRc && !backupNeedsRe && !browserNeedsWrite) {
       if (rawSnapshot) fs.rmSync(rawSnapshot.backupDir, { recursive: true, force: true });
       io.log(opts.command === 'restore' ? '已是原始状态，无需修改。' : `已就绪：${featureLabels(desired).join('、') || '（无）'}，无需修改。`);
       return 0;
@@ -871,8 +1294,12 @@ export async function run(argv, io = console) {
         if (baselineMetaRaw === null) await db.del(metaKey);
         else await db.put(metaKey, encodeLocalStorage(baselineMetaRaw));
       }
-      if (rcNeedsWrite) {
-        const newRaw = setRemoteConnectionsConfig(configRaw ?? '', rcTarget.action === 'set' ? rcTarget.value : null);
+      if (rcNeedsWrite || reNeedsWrite) {
+        let newRaw = configRaw ?? '';
+        try {
+          if (rcNeedsWrite) newRaw = setRemoteConnectionsConfig(newRaw, rcTarget.action === 'set' ? rcTarget.value : null);
+          if (reNeedsWrite) newRaw = setReasoningEffortsConfig(newRaw, reChanges, { removeEmptyDesktopTable: reRemoveEmptyDesktopTable });
+        } catch (error) { throw new Error(`无法更新 Codex 配置：${error.message}`); }
         fs.mkdirSync(path.dirname(configPath), { recursive: true });
         fs.writeFileSync(configPath, newRaw, 'utf8');
         configRaw = newRaw;
@@ -883,11 +1310,27 @@ export async function run(argv, io = console) {
       io.log('已恢复首次修改前的原始缓存，并移除本工具添加的本地增强。');
       io.log(`原始状态：${baselineRaw === null ? '缓存条目不存在（应用默认）' : '保留的原始 Statsig 评估缓存'}`);
       const finalRc = configRaw === null ? false : parseRemoteConnectionsConfig(configRaw).value === true;
+      const finalRe = parseReasoningEffortsConfig(configRaw ?? '');
+      const finalReEnabled = finalRe.enabledReasoningEfforts.exists ? finalRe.enabledReasoningEfforts.value : null;
+      const finalShowUltra = finalRe.showUltraInModelPickerSlider.exists ? finalRe.showUltraInModelPickerSlider.value : null;
+      if (reBaseline.enabledReasoningEfforts) {
+        const ok = reBaseline.enabledReasoningEfforts.existed
+          ? sameStringArray(finalReEnabled, reBaseline.enabledReasoningEfforts.value)
+          : finalReEnabled === null;
+        if (!ok) throw new Error('写入校验失败：enabled-reasoning-efforts 未恢复到原始状态');
+      }
+      if (reBaseline.showUltraInModelPickerSlider) {
+        const ok = reBaseline.showUltraInModelPickerSlider.existed
+          ? finalShowUltra === reBaseline.showUltraInModelPickerSlider.value
+          : finalShowUltra === null;
+        if (!ok) throw new Error('写入校验失败：show-ultra-in-model-picker-slider 未恢复到原始状态');
+      }
+      const finalReActive = sameStringArray(finalReEnabled, enabledEffortTarget) && finalShowUltra === REASONING.SHOW_ULTRA;
       const finalBrowser = browserServiceExists && browserNeedsWrite
         ? isBrowserUsePatched(fs.readFileSync(browserServicePath, 'utf8'))
         : browserPatched;
       if (browserServiceExists && finalBrowser) throw new Error('写入校验失败：Browser 插件离线兜底未还原');
-      io.log(`生效功能：汉化=${isZhEffectivelyEnabled(baselineEvaluation)}；Computer Use=${isCuEffectivelyEnabled(baselineEvaluation)}；SSH 远程连接=${finalRc}；Edge 浏览器接管=${finalBrowser}`);
+      io.log(`生效功能：汉化=${isZhEffectivelyEnabled(baselineEvaluation)}；Computer Use=${isCuEffectivelyEnabled(baselineEvaluation)}；SSH 远程连接=${finalRc}；Edge 浏览器接管=${finalBrowser}；思考强度选项=${finalReActive}`);
       if (rawSnapshot) io.log(`本次修改前的文件级快照：${rawSnapshot.backupDir}`);
       return 0;
     }
@@ -908,10 +1351,12 @@ export async function run(argv, io = console) {
       verified = parseEvaluation(parseEnvelope(await db.get(evalKey)));
     }
 
-    if (rcNeedsWrite) {
-      let newRaw;
-      try { newRaw = setRemoteConnectionsConfig(configRaw ?? '', rcTarget.action === 'set' ? rcTarget.value : null); }
-      catch (error) { throw new Error(`无法更新 Codex 配置：${error.message}`); }
+    if (rcNeedsWrite || reNeedsWrite) {
+      let newRaw = configRaw ?? '';
+      try {
+        if (rcNeedsWrite) newRaw = setRemoteConnectionsConfig(newRaw, rcTarget.action === 'set' ? rcTarget.value : null);
+        if (reNeedsWrite) newRaw = setReasoningEffortsConfig(newRaw, reChanges, { removeEmptyDesktopTable: reRemoveEmptyDesktopTable });
+      } catch (error) { throw new Error(`无法更新 Codex 配置：${error.message}`); }
       mutated = true;
       fs.mkdirSync(path.dirname(configPath), { recursive: true });
       fs.writeFileSync(configPath, newRaw, 'utf8');
@@ -921,18 +1366,25 @@ export async function run(argv, io = console) {
 
     if (!savedBackup) {
       mutated = true;
+      const configBaseline = {};
+      if (rcRecordBaseline) configBaseline.remoteConnections = rcRecordBaseline;
+      if (reRecordBaseline) configBaseline.reasoningEfforts = reRecordBaseline;
       const backup = {
         cache: baselineRaw,
         meta: baselineMetaRaw,
         savedAt: now,
         ...(opts.manageEnv ? { env: { [envName]: currentEnv } } : {}),
-        ...(rcRecordBaseline ? { config: { remoteConnections: rcRecordBaseline } } : {}),
+        ...(Object.keys(configBaseline).length ? { config: configBaseline } : {}),
       };
       await db.put(backupKey, encodeLocalStorage(backup));
-    } else if (backupNeedsEnv || backupNeedsRc) {
+    } else if (backupNeedsEnv || backupNeedsRc || backupNeedsRe) {
       mutated = true;
       if (backupNeedsEnv) savedBackup.env = { ...(savedBackup.env || {}), [envName]: baselineEnv };
-      if (backupNeedsRc) savedBackup.config = { ...(savedBackup.config || {}), remoteConnections: rcRecordBaseline };
+      if (backupNeedsRc || backupNeedsRe) {
+        savedBackup.config = { ...(savedBackup.config || {}) };
+        if (backupNeedsRc) savedBackup.config.remoteConnections = rcRecordBaseline;
+        if (backupNeedsRe) savedBackup.config.reasoningEfforts = { ...(savedBackup.config.reasoningEfforts || {}), ...reRecordBaseline };
+      }
       await db.put(backupKey, encodeLocalStorage(savedBackup));
     }
     if (browserNeedsWrite) {
@@ -960,6 +1412,28 @@ export async function run(argv, io = console) {
         : !finalRcState.exists;
       if (!ok) throw new Error('写入校验失败：remote_connections 未恢复到原始状态');
     }
+    const finalReState = parseReasoningEffortsConfig(configRaw ?? '');
+    const finalReEnabled = finalReState.enabledReasoningEfforts.exists ? finalReState.enabledReasoningEfforts.value : null;
+    const finalShowUltra = finalReState.showUltraInModelPickerSlider.exists ? finalReState.showUltraInModelPickerSlider.value : null;
+    if (desired.has(FEATURES.REASONING_EFFORTS)) {
+      if (!(sameStringArray(finalReEnabled, enabledEffortTarget) && finalShowUltra === REASONING.SHOW_ULTRA)) {
+        throw new Error('写入校验失败：思考强度选项未生效');
+      }
+    } else {
+      if (reBaseline.enabledReasoningEfforts) {
+        const ok = reBaseline.enabledReasoningEfforts.existed
+          ? sameStringArray(finalReEnabled, reBaseline.enabledReasoningEfforts.value)
+          : finalReEnabled === null;
+        if (!ok) throw new Error('写入校验失败：enabled-reasoning-efforts 未恢复到原始状态');
+      }
+      if (reBaseline.showUltraInModelPickerSlider) {
+        const ok = reBaseline.showUltraInModelPickerSlider.existed
+          ? finalShowUltra === reBaseline.showUltraInModelPickerSlider.value
+          : finalShowUltra === null;
+        if (!ok) throw new Error('写入校验失败：show-ultra-in-model-picker-slider 未恢复到原始状态');
+      }
+    }
+    const finalReActive = sameStringArray(finalReEnabled, enabledEffortTarget) && finalShowUltra === REASONING.SHOW_ULTRA;
     let finalBrowserPatched = browserPatched;
     if (browserServiceExists) {
       try { finalBrowserPatched = isBrowserUsePatched(fs.readFileSync(browserServicePath, 'utf8')); }
@@ -969,11 +1443,11 @@ export async function run(argv, io = console) {
     }
 
     io.log(`${opts.command === 'apply' ? '已启用' : '已更新'}：${featureLabels(desired).join('、')}`);
-    io.log(`汉化=${isZhEffectivelyEnabled(verified)}；Computer Use=${isCuEffectivelyEnabled(verified)}；SSH 远程连接=${finalRcState.value === true}；Edge 浏览器接管=${finalBrowserPatched}`);
+    io.log(`汉化=${isZhEffectivelyEnabled(verified)}；Computer Use=${isCuEffectivelyEnabled(verified)}；SSH 远程连接=${finalRcState.value === true}；Edge 浏览器接管=${finalBrowserPatched}；思考强度选项=${finalReActive}`);
     if (opts.manageEnv) io.log(`用户环境变量 ${envName}=${desiredEnv ?? '（未设置）'}`);
     io.log(`本次修改前的文件级快照：${rawSnapshot.backupDir}`);
     if (!desired.has(FEATURES.ZH)) io.log('提示：未启用汉化，界面语言将取决于原版设置/原始缓存。');
-    io.log('下一步：从原来的开始菜单入口正常打开 Codex；Computer Use、SSH 远程连接与 Edge 浏览器接管请新建或重新打开会话再测试。');
+    io.log('下一步：从原来的开始菜单入口正常打开 Codex；Computer Use、SSH 远程连接、思考强度选项与 Edge 浏览器接管请新建或重新打开会话再测试。');
     return 0;
   } catch (error) {
     io.error(`操作失败：${error?.message || error}`);

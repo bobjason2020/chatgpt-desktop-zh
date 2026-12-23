@@ -1,8 +1,8 @@
 {
   "name": "codex-windows-local-features",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
-  "description": "Optional local enhancements for the original Codex/ChatGPT desktop app on Windows: Simplified Chinese UI, native Computer Use, offline-safe Edge/Chrome extension browser takeover, and the SSH/Remote connections switch.",
+  "description": "Optional local enhancements for the original Codex/ChatGPT desktop app on Windows: Simplified Chinese UI, native Computer Use, offline-safe Edge/Chrome extension browser takeover, extra reasoning-effort options (max/ultra), and the SSH/Remote connections switch.",
   "license": "MIT",
   "engines": {
     "node": ">=22"

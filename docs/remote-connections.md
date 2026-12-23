@@ -28,7 +28,7 @@ remote_connections = true
 
 ## 统一管理器的用法
 
-`tools/codex-local-features.mjs` 将该项作为与 `--zh`、`--computer-use`、`--browser-use` 并列的可选功能，只在用户明确要求时启用：
+`tools/codex-local-features.mjs` 将该项作为与 `--zh`、`--computer-use`、`--browser-use`、`--reasoning-efforts` 并列的可选功能，只在用户明确要求时启用：
 
 ```powershell
 # 先完全退出 Codex

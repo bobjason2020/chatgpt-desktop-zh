@@ -67,7 +67,7 @@ node tools/codex-local-features.mjs remove --browser-use
 node tools/codex-local-features.mjs restore
 ```
 
-- `--browser-use` 可和 `--zh`、`--computer-use`、`--remote-connections` 任意组合；`--browser` 是兼容别名。
+- `--browser-use` 可和 `--zh`、`--computer-use`、`--reasoning-efforts`、`--remote-connections` 任意组合；`--browser` 是兼容别名。
 - 默认按版本号选择 `%USERPROFILE%\.codex\plugins\cache\openai-bundled\browser` 下最新的 `browser-service.mjs`；也支持 `--browser-service <文件或缓存目录>` 指定路径（诊断/测试用）。
 - 只改缓存的 `browser-service.mjs`，不改 `WindowsApps` 安装包、Edge/Chrome 扩展文件、浏览器 profile 或 `config.toml`；只启用本功能时不会改写 Statsig 评估缓存或 `config.toml`。
 - 每次修改前的文件级快照默认保存在 `%USERPROFILE%\.codex\backups\codex-local-features-<UTC时间>\`，其中包含原 `browser-service.mjs` 副本。

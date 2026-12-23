@@ -8,9 +8,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 
 import {
-  BROWSER, CACHE, FEATURES, buildEvaluation, isBrowserUsePatched, isCuEffectivelyEnabled,
-  isCuOverride, isZhEffectivelyEnabled, isZhOverride, parseCli, parseRemoteConnectionsConfig,
-  patchBrowserUseService, setRemoteConnectionsConfig, unpatchBrowserUseService,
+  BROWSER, CACHE, FEATURES, REASONING, buildEvaluation, isBrowserUsePatched, isCuEffectivelyEnabled,
+  isCuOverride, isZhEffectivelyEnabled, isZhOverride, parseCli, parseReasoningEffortsConfig,
+  parseRemoteConnectionsConfig, parseTomlStringArray, patchBrowserUseService,
+  setReasoningEffortsConfig, setRemoteConnectionsConfig, unpatchBrowserUseService,
 } from '../tools/codex-local-features.mjs';
 
 const require = createRequire(import.meta.url);
@@ -122,14 +123,69 @@ test('pure state builder keeps original data and applies overrides independently
 });
 
 test('CLI arguments are explicit and reject unknown switches', () => {
-  const parsed = parseCli(['apply', '--zh', '--computer-use', '--browser-use', '--remote-connections', '--no-env', '--config', 'custom.toml', '--browser-service', 'browser-service.mjs']);
+  const parsed = parseCli(['apply', '--zh', '--computer-use', '--browser-use', '--reasoning-efforts', '--remote-connections', '--no-env', '--config', 'custom.toml', '--browser-service', 'browser-service.mjs']);
   assert.equal(parsed.command, 'apply');
-  assert.deepEqual([...parsed.features].sort(), [FEATURES.COMPUTER_USE, FEATURES.BROWSER_USE, FEATURES.REMOTE_CONNECTIONS, FEATURES.ZH].sort());
+  assert.deepEqual([...parsed.features].sort(), [FEATURES.COMPUTER_USE, FEATURES.BROWSER_USE, FEATURES.REASONING_EFFORTS, FEATURES.REMOTE_CONNECTIONS, FEATURES.ZH].sort());
   assert.equal(parsed.manageEnv, false);
   assert.equal(parsed.configPath, 'custom.toml');
   assert.equal(parsed.browserServicePath, 'browser-service.mjs');
   assert.deepEqual([...parseCli(['apply', '--browser']).features], [FEATURES.BROWSER_USE], '--browser is a compatibility alias');
+  assert.deepEqual([...parseCli(['apply', '--reasoning']).features], [FEATURES.REASONING_EFFORTS], '--reasoning is a compatibility alias');
   assert.throws(() => parseCli(['apply', '--everything']), /未知参数/);
+});
+
+test('desktop reasoning-effort editor only touches its own keys', () => {
+  const empty = parseReasoningEffortsConfig('');
+  assert.equal(empty.enabledReasoningEfforts.exists, false);
+  assert.equal(empty.enabledReasoningEfforts.value, null);
+  assert.equal(empty.showUltraInModelPickerSlider.exists, false);
+  assert.equal(empty.showUltraInModelPickerSlider.value, null);
+  assert.deepEqual([...REASONING.ENABLED_EFFORTS], ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+  assert.equal(REASONING.SHOW_ULTRA, true);
+
+  const target = { enabledReasoningEfforts: [...REASONING.ENABLED_EFFORTS], showUltraInModelPickerSlider: true };
+  const base = 'model = "x"\n\n[desktop]\nlocaleOverride = "zh-CN"\nappearanceTheme = "dark"\n\n[features]\nremote_connections = true\n';
+  const added = setReasoningEffortsConfig(base, target);
+  assert.equal(
+    added,
+    'model = "x"\n\n[desktop]\nlocaleOverride = "zh-CN"\nappearanceTheme = "dark"\nenabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]\nshow-ultra-in-model-picker-slider = true\n\n[features]\nremote_connections = true\n',
+  );
+  const parsed = parseReasoningEffortsConfig(added);
+  assert.deepEqual(parsed.enabledReasoningEfforts.value, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+  assert.equal(parsed.enabledReasoningEfforts.kind, 'desktop-table');
+  assert.equal(parsed.showUltraInModelPickerSlider.value, true);
+  assert.equal(parseReasoningEffortsConfig(base).enabledReasoningEfforts.exists, false);
+  assert.equal(setReasoningEffortsConfig(added, target), added, 'setting the same parsed values is byte-for-byte idempotent');
+  assert.equal(setReasoningEffortsConfig(added, { enabledReasoningEfforts: null, showUltraInModelPickerSlider: null }), base, 'deleting both keys restores the original text');
+
+  const custom = '[desktop]\nenabled-reasoning-efforts = ["low", "medium", "high"] # my levels\nshow-ultra-in-model-picker-slider = false # keep me\nlocaleOverride = "zh-CN"\n';
+  const updated = setReasoningEffortsConfig(custom, target);
+  assert.equal(updated, '[desktop]\nenabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max", "ultra"] # my levels\nshow-ultra-in-model-picker-slider = true # keep me\nlocaleOverride = "zh-CN"\n');
+  assert.equal(setReasoningEffortsConfig(updated, { enabledReasoningEfforts: ['low', 'medium', 'high'], showUltraInModelPickerSlider: false }), custom);
+
+  const crlf = 'desktop.enabled-reasoning-efforts = [\'low\', \'medium\']\r\ndesktop.show-ultra-in-model-picker-slider = false\r\n[other]\r\na = 1\r\n';
+  assert.deepEqual(parseReasoningEffortsConfig(crlf).enabledReasoningEfforts.value, ['low', 'medium']);
+  assert.equal(parseReasoningEffortsConfig(crlf).enabledReasoningEfforts.kind, 'dotted-root');
+  const crlfUpdated = setReasoningEffortsConfig(crlf, target);
+  assert.equal(crlfUpdated, 'desktop.enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]\r\ndesktop.show-ultra-in-model-picker-slider = true\r\n[other]\r\na = 1\r\n');
+
+  const multiline = '[desktop]\nenabled-reasoning-efforts = [\n  "low",\n  "medium", # inline\n]\nshow-ultra-in-model-picker-slider = false\n';
+  assert.deepEqual(parseReasoningEffortsConfig(multiline).enabledReasoningEfforts.value, ['low', 'medium']);
+  assert.equal(setReasoningEffortsConfig(multiline, { enabledReasoningEfforts: ['low', 'max'] }), '[desktop]\nenabled-reasoning-efforts = ["low", "max"]\nshow-ultra-in-model-picker-slider = false\n');
+
+  const noDesktop = 'model = "x"\n';
+  const withDesktop = setReasoningEffortsConfig(noDesktop, target);
+  assert.equal(withDesktop, 'model = "x"\n\n[desktop]\nenabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]\nshow-ultra-in-model-picker-slider = true\n');
+  assert.equal(setReasoningEffortsConfig(withDesktop, { enabledReasoningEfforts: null, showUltraInModelPickerSlider: null }, { removeEmptyDesktopTable: true }), noDesktop);
+
+  assert.throws(() => parseReasoningEffortsConfig('[desktop]\nenabled-reasoning-efforts = "low"\n'), /不是字符串数组/);
+  assert.throws(() => parseReasoningEffortsConfig('[desktop]\nenabled-reasoning-efforts = [1, 2]\n'), /只能包含字符串/);
+  assert.throws(() => parseReasoningEffortsConfig('[desktop]\nshow-ultra-in-model-picker-slider = "yes"\n'), /布尔/);
+  assert.throws(() => parseReasoningEffortsConfig('[desktop]\nshow-ultra-in-model-picker-slider = true\nshow-ultra-in-model-picker-slider = false\n'), /出现多次/);
+  assert.throws(() => parseReasoningEffortsConfig('[desktop]\na = 1\n[desktop]\nb = 2\n'), /重复/);
+  assert.throws(() => setReasoningEffortsConfig('desktop = { localeOverride = "zh-CN" }\n', target), /内联表/);
+  assert.throws(() => setReasoningEffortsConfig('', { enabledReasoningEfforts: ['low', 'turbo'] }), /无效的思考强度列表/);
+  assert.deepEqual(parseTomlStringArray('["low", \'max\',]'), ['low', 'max']);
 });
 
 test('browser-service patch is pure, idempotent and reversible', () => {
@@ -533,4 +589,124 @@ test('browser-use fails cleanly when the Browser plugin cache is missing or unsu
   assert.equal(fs.readFileSync(browserPath, 'utf8'), unsupported);
   const snapshotDirs = fs.readdirSync(path.dirname(dir)).filter(name => name.startsWith(path.basename(dir) + '-snapshot-'));
   assert.equal(snapshotDirs.length, 0, 'failed patch must clean up the empty safety snapshot');
+});
+
+test('reasoning-efforts is opt-in, edits only [desktop] config keys and restores its original values', async t => {
+  const dir = path.join(tempDir(t), 'leveldb');
+  const originalConfig = 'model = "test"\n\n[desktop]\nlocaleOverride = "zh-CN"\nappearanceTheme = "dark"\n';
+  const configPath = writeConfig(dir, originalConfig);
+  const { originalEvaluation } = await writeMinimalDb(dir);
+  const evalBefore = (await readDb(dir)).get(evalKey.toString('latin1'));
+
+  let status = JSON.parse(runCli('status', dir).stdout);
+  assert.equal(status.effective.reasoningEfforts.enabled, false);
+  assert.equal(status.effective.reasoningEfforts.source, 'none');
+  assert.deepEqual(status.codexConfig.reasoningEfforts, {
+    enabledReasoningEfforts: { present: false, value: null },
+    showUltraInModelPickerSlider: { present: false, value: null },
+  });
+  assert.deepEqual(status.locallyManaged, []);
+
+  // Other features never touch [desktop].
+  assertOk(runCli('apply', dir, ['--zh']));
+  assert.equal(fs.readFileSync(configPath, 'utf8'), originalConfig);
+  assert.equal(parseReasoningEffortsConfig(fs.readFileSync(configPath, 'utf8')).enabledReasoningEfforts.exists, false);
+  assert.ok(!evalBefore.equals((await readDb(dir)).get(evalKey.toString('latin1'))), '--zh must have materialized its Statsig override');
+  const evalBeforeRe = (await readDb(dir)).get(evalKey.toString('latin1'));
+
+  const out = runCli('apply', dir, ['--reasoning-efforts']);
+  assertOk(out);
+  assert.match(out.stdout, /已启用：汉化、思考强度选项/);
+  const expected = 'model = "test"\n\n[desktop]\nlocaleOverride = "zh-CN"\nappearanceTheme = "dark"\nenabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]\nshow-ultra-in-model-picker-slider = true\n';
+  assert.equal(fs.readFileSync(configPath, 'utf8'), expected);
+  assert.ok(evalBeforeRe.equals((await readDb(dir)).get(evalKey.toString('latin1'))), 'reasoning-efforts only must not rewrite Statsig cache');
+  const snapshotDir = out.stdout.match(/文件级快照：(.+)/)[1].trim();
+  assert.equal(fs.readFileSync(path.join(snapshotDir, 'config.toml'), 'utf8'), originalConfig, 'snapshot includes original config.toml');
+
+  status = JSON.parse(runCli('status', dir).stdout);
+  assert.deepEqual(status.locallyManaged, ['汉化', '思考强度选项']);
+  assert.equal(status.effective.zh.enabled, true);
+  assert.equal(status.effective.reasoningEfforts.enabled, true);
+  assert.equal(status.effective.reasoningEfforts.source, 'local-override');
+  assert.deepEqual(status.effective.reasoningEfforts.enabledReasoningEfforts.value, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+  assert.equal(status.effective.reasoningEfforts.showUltraInModelPickerSlider.value, true);
+
+  // Repeat is byte-for-byte idempotent.
+  assert.match(runCli('apply', dir, ['--zh', '--reasoning-efforts']).stdout, /无需修改/);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), expected);
+
+  // Removing only reasoning-efforts restores config.toml and keeps zh.
+  assertOk(runCli('remove', dir, ['--reasoning-efforts']));
+  assert.equal(fs.readFileSync(configPath, 'utf8'), originalConfig);
+  status = JSON.parse(runCli('status', dir).stdout);
+  assert.deepEqual(status.locallyManaged, ['汉化']);
+  assert.equal(status.effective.reasoningEfforts.enabled, false);
+  assert.equal(status.effective.zh.enabled, true);
+  assert.match(runCli('remove', dir, ['--reasoning-efforts']).stdout, /无需修改/);
+
+  // Full restore returns both stores.
+  assertOk(runCli('apply', dir, ['--zh', '--reasoning-efforts']));
+  assert.match(runCli('restore', dir).stdout, /已恢复首次修改前/);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), originalConfig);
+  assert.deepEqual(await evaluationOf(dir), originalEvaluation);
+  status = JSON.parse(runCli('status', dir).stdout);
+  assert.deepEqual(status.locallyManaged, []);
+  assert.equal(status.effective.reasoningEfforts.enabled, false);
+  assert.equal(status.effective.reasoningEfforts.source, 'none');
+});
+
+test('reasoning-efforts respects pre-existing values, fixes partial configs and cleans up a created table', async t => {
+  // Original already target: apply is a no-op, remove/restore leave it alone.
+  const dirTarget = path.join(tempDir(t), 'leveldb');
+  const targetConfig = '[desktop]\nenabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]\nshow-ultra-in-model-picker-slider = true\nlocaleOverride = "zh-CN"\n';
+  const targetPath = writeConfig(dirTarget, targetConfig);
+  await writeMinimalDb(dirTarget);
+  let status = JSON.parse(runCli('status', dirTarget).stdout);
+  assert.equal(status.effective.reasoningEfforts.enabled, true);
+  assert.equal(status.effective.reasoningEfforts.source, 'config');
+  assert.deepEqual(status.locallyManaged, []);
+  assert.match(runCli('apply', dirTarget, ['--reasoning-efforts']).stdout, /已就绪：思考强度选项，无需修改/);
+  assert.equal(fs.readFileSync(targetPath, 'utf8'), targetConfig);
+  assertOk(runCli('remove', dirTarget, ['--reasoning-efforts']));
+  assertOk(runCli('restore', dirTarget));
+  assert.equal(fs.readFileSync(targetPath, 'utf8'), targetConfig);
+
+  // Original custom list / explicit false: apply updates and preserves inline comments; remove restores exact original.
+  const dirCustom = path.join(tempDir(t), 'leveldb');
+  const customConfig = '[desktop]\nenabled-reasoning-efforts = ["low", "medium", "high"] # tuner\nshow-ultra-in-model-picker-slider = false # user set\nlocaleOverride = "zh-CN"\n';
+  const customPath = writeConfig(dirCustom, customConfig);
+  await writeMinimalDb(dirCustom);
+  status = JSON.parse(runCli('status', dirCustom).stdout);
+  assert.equal(status.effective.reasoningEfforts.enabled, false);
+  assert.equal(status.effective.reasoningEfforts.source, 'none');
+  assertOk(runCli('apply', dirCustom, ['--reasoning-efforts']));
+  assert.equal(fs.readFileSync(customPath, 'utf8'), '[desktop]\nenabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max", "ultra"] # tuner\nshow-ultra-in-model-picker-slider = true # user set\nlocaleOverride = "zh-CN"\n');
+  status = JSON.parse(runCli('status', dirCustom).stdout);
+  assert.equal(status.effective.reasoningEfforts.source, 'local-override');
+  assert.deepEqual(status.locallyManaged, ['思考强度选项']);
+  assertOk(runCli('remove', dirCustom, ['--reasoning-efforts']));
+  assert.equal(fs.readFileSync(customPath, 'utf8'), customConfig);
+  status = JSON.parse(runCli('status', dirCustom).stdout);
+  assert.deepEqual(status.locallyManaged, []);
+  assert.equal(status.effective.reasoningEfforts.enabled, false);
+
+  // Original only partially matching: only the differing key is recorded/managed.
+  const dirPartial = path.join(tempDir(t), 'leveldb');
+  const partialConfig = '[desktop]\nenabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]\nlocaleOverride = "zh-CN"\n';
+  const partialPath = writeConfig(dirPartial, partialConfig);
+  await writeMinimalDb(dirPartial);
+  assertOk(runCli('apply', dirPartial, ['--reasoning-efforts']));
+  assert.equal(parseReasoningEffortsConfig(fs.readFileSync(partialPath, 'utf8')).showUltraInModelPickerSlider.value, true);
+  assertOk(runCli('remove', dirPartial, ['--reasoning-efforts']));
+  assert.equal(fs.readFileSync(partialPath, 'utf8'), partialConfig);
+
+  // No [desktop] table at all: apply creates it; remove deletes the added keys and the created table.
+  const dirFresh = path.join(tempDir(t), 'leveldb');
+  const freshConfig = 'model = "test"\n';
+  const freshPath = writeConfig(dirFresh, freshConfig);
+  await writeMinimalDb(dirFresh);
+  assertOk(runCli('apply', dirFresh, ['--reasoning-efforts']));
+  assert.equal(fs.readFileSync(freshPath, 'utf8'), 'model = "test"\n\n[desktop]\nenabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]\nshow-ultra-in-model-picker-slider = true\n');
+  assertOk(runCli('remove', dirFresh, ['--reasoning-efforts']));
+  assert.equal(fs.readFileSync(freshPath, 'utf8'), freshConfig);
 });
