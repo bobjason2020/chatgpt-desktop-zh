@@ -8,9 +8,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 
 import {
-  CACHE, FEATURES, buildEvaluation, isCuEffectivelyEnabled, isCuOverride,
-  isZhEffectivelyEnabled, isZhOverride, parseCli, parseRemoteConnectionsConfig,
-  setRemoteConnectionsConfig,
+  BROWSER, CACHE, FEATURES, buildEvaluation, isBrowserUsePatched, isCuEffectivelyEnabled,
+  isCuOverride, isZhEffectivelyEnabled, isZhOverride, parseCli, parseRemoteConnectionsConfig,
+  patchBrowserUseService, setRemoteConnectionsConfig, unpatchBrowserUseService,
 } from '../tools/codex-local-features.mjs';
 
 const require = createRequire(import.meta.url);
@@ -55,13 +55,25 @@ async function readDb(dir) {
 function configFileFor(dir) {
   return path.join(path.dirname(dir), path.basename(dir) + '-config.toml');
 }
+function browserFileFor(dir) {
+  return path.join(path.dirname(dir), path.basename(dir) + '-browser-service.mjs');
+}
 function writeConfig(dir, text) {
   const file = configFileFor(dir);
   fs.writeFileSync(file, text, 'utf8');
   return file;
 }
+function fakeBrowserServiceSource() {
+  return `// fake cached browser-service for tests\nconst before = 1;\n${BROWSER.ORIGINAL}\nconst after = 2;\n`;
+}
+function writeBrowserService(dir, source = fakeBrowserServiceSource()) {
+  const file = browserFileFor(dir);
+  fs.writeFileSync(file, source, 'utf8');
+  return file;
+}
 function runCli(command, dir, args = [], entry = cli) {
-  const result = spawnSync(process.execPath, [entry, command, '--db', dir, '--config', configFileFor(dir), '--no-env', '--backup-dir', path.join(dir, '..', path.basename(dir) + '-snapshot-' + Math.random().toString(36).slice(2, 8)), ...args], { encoding: 'utf8' });
+  const browserArgs = args.includes('--browser-service') ? [] : ['--browser-service', browserFileFor(dir)];
+  const result = spawnSync(process.execPath, [entry, command, '--db', dir, '--config', configFileFor(dir), '--no-env', '--backup-dir', path.join(dir, '..', path.basename(dir) + '-snapshot-' + Math.random().toString(36).slice(2, 8)), ...browserArgs, ...args], { encoding: 'utf8' });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 function assertOk(result) {
@@ -110,12 +122,31 @@ test('pure state builder keeps original data and applies overrides independently
 });
 
 test('CLI arguments are explicit and reject unknown switches', () => {
-  const parsed = parseCli(['apply', '--zh', '--computer-use', '--remote-connections', '--no-env', '--config', 'custom.toml']);
+  const parsed = parseCli(['apply', '--zh', '--computer-use', '--browser-use', '--remote-connections', '--no-env', '--config', 'custom.toml', '--browser-service', 'browser-service.mjs']);
   assert.equal(parsed.command, 'apply');
-  assert.deepEqual([...parsed.features].sort(), [FEATURES.COMPUTER_USE, FEATURES.REMOTE_CONNECTIONS, FEATURES.ZH].sort());
+  assert.deepEqual([...parsed.features].sort(), [FEATURES.COMPUTER_USE, FEATURES.BROWSER_USE, FEATURES.REMOTE_CONNECTIONS, FEATURES.ZH].sort());
   assert.equal(parsed.manageEnv, false);
   assert.equal(parsed.configPath, 'custom.toml');
+  assert.equal(parsed.browserServicePath, 'browser-service.mjs');
+  assert.deepEqual([...parseCli(['apply', '--browser']).features], [FEATURES.BROWSER_USE], '--browser is a compatibility alias');
   assert.throws(() => parseCli(['apply', '--everything']), /未知参数/);
+});
+
+test('browser-service patch is pure, idempotent and reversible', () => {
+  const original = fakeBrowserServiceSource();
+  const patched = patchBrowserUseService(original);
+  assert.equal(patched.changed, true);
+  assert.equal(isBrowserUsePatched(original), false);
+  assert.equal(isBrowserUsePatched(patched.source), true);
+  assert.equal(patched.source.includes(BROWSER.MARKER), true);
+  assert.equal(patchBrowserUseService(patched.source).changed, false, 'patching twice is a no-op');
+  assert.equal(patchBrowserUseService(patched.source).source, patched.source);
+  assert.equal(unpatchBrowserUseService(patched.source).changed, true);
+  assert.equal(unpatchBrowserUseService(patched.source).source, original, 'unpatch restores the exact original bytes');
+  assert.equal(unpatchBrowserUseService(original).changed, false, 'unpatching an original file is a no-op');
+  assert.throws(() => patchBrowserUseService('const x = 1;\n'), /预期补丁位置/);
+  assert.throws(() => patchBrowserUseService(`${BROWSER.MARKER} without our exact patch`), /未知来源/);
+  assert.throws(() => unpatchBrowserUseService(`${BROWSER.MARKER} without our exact patch`), /不是本工具写入/);
 });
 
 test('remote_connections config editor only touches its own boolean', () => {
@@ -419,4 +450,87 @@ test('remote_connections respects a pre-existing original value', async t => {
   assert.equal(fs.readFileSync(pathFalse, 'utf8'), configFalse);
   assertOk(runCli('restore', dirFalse));
   assert.equal(fs.readFileSync(pathFalse, 'utf8'), configFalse);
+});
+
+test('browser-use is opt-in, patches only the cached browser-service and reverses cleanly', async t => {
+  const dir = path.join(tempDir(t), 'leveldb');
+  const configPath = writeConfig(dir, 'model = "test"\n');
+  const { originalEvaluation } = await writeMinimalDb(dir);
+  const originalService = fakeBrowserServiceSource();
+  const browserPath = writeBrowserService(dir, originalService);
+  const evalBefore = (await readDb(dir)).get(evalKey.toString('latin1'));
+
+  let status = JSON.parse(runCli('status', dir).stdout);
+  assert.equal(status.effective.browserUse.enabled, false);
+  assert.equal(status.effective.browserUse.source, 'none');
+  assert.equal(status.browserService.path, browserPath);
+  assert.equal(status.browserService.exists, true);
+  assert.equal(status.browserService.patched, false);
+  assert.deepEqual(status.locallyManaged, []);
+
+  // Applying Browser Use only touches browser-service.mjs; cache and config stay byte-for-byte unchanged.
+  const out = runCli('apply', dir, ['--browser-use']);
+  assertOk(out);
+  assert.match(out.stdout, /已启用：Edge 浏览器接管/);
+  assert.equal(fs.readFileSync(browserPath, 'utf8'), patchBrowserUseService(originalService).source);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), 'model = "test"\n');
+  assert.ok(evalBefore.equals((await readDb(dir)).get(evalKey.toString('latin1'))), 'browser-use only must not rewrite Statsig cache');
+  const snapshotDir = out.stdout.match(/文件级快照：(.+)/)[1].trim();
+  assert.equal(fs.readFileSync(path.join(snapshotDir, 'browser-service.mjs'), 'utf8'), originalService, 'snapshot includes original browser-service.mjs');
+
+  status = JSON.parse(runCli('status', dir).stdout);
+  assert.equal(status.effective.browserUse.enabled, true);
+  assert.equal(status.effective.browserUse.source, 'local-override');
+  assert.equal(status.browserService.patched, true);
+  assert.deepEqual(status.locallyManaged, ['Edge 浏览器接管']);
+
+  // Repeating the same apply is byte-for-byte idempotent and creates no new edits.
+  const patchedBeforeRepeat = fs.readFileSync(browserPath, 'utf8');
+  assert.match(runCli('apply', dir, ['--browser-use']).stdout, /无需修改/);
+  assert.equal(fs.readFileSync(browserPath, 'utf8'), patchedBeforeRepeat);
+
+  // Combine with zh, then remove only browser-use: zh remains and browser-service is restored exactly.
+  assertOk(runCli('apply', dir, ['--zh', '--browser-use']));
+  status = JSON.parse(runCli('status', dir).stdout);
+  assert.deepEqual(status.locallyManaged, ['汉化', 'Edge 浏览器接管']);
+  assert.equal(isZhEffectivelyEnabled(await evaluationOf(dir)), true);
+  assertOk(runCli('remove', dir, ['--browser-use']));
+  assert.equal(fs.readFileSync(browserPath, 'utf8'), originalService);
+  status = JSON.parse(runCli('status', dir).stdout);
+  assert.deepEqual(status.locallyManaged, ['汉化']);
+  assert.equal(status.effective.browserUse.enabled, false);
+  assert.equal(isZhEffectivelyEnabled(await evaluationOf(dir)), true);
+
+  // Full restore returns the Browser plugin cache, Statsig cache and config to their original state.
+  assertOk(runCli('apply', dir, ['--browser-use']));
+  assert.equal(isBrowserUsePatched(fs.readFileSync(browserPath, 'utf8')), true);
+  assert.match(runCli('restore', dir).stdout, /已恢复首次修改前/);
+  assert.equal(fs.readFileSync(browserPath, 'utf8'), originalService);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), 'model = "test"\n');
+  assert.deepEqual(await evaluationOf(dir), originalEvaluation);
+  status = JSON.parse(runCli('status', dir).stdout);
+  assert.equal(status.effective.browserUse.enabled, false);
+  assert.deepEqual(status.locallyManaged, []);
+  assert.match(runCli('restore', dir).stdout, /无需修改/);
+});
+
+test('browser-use fails cleanly when the Browser plugin cache is missing or unsupported', async t => {
+  const dir = path.join(tempDir(t), 'leveldb');
+  await writeMinimalDb(dir);
+
+  // No browser-service.mjs was created in this temp directory.
+  let result = runCli('apply', dir, ['--browser-use']);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /找不到或无法读取 Browser 插件缓存/);
+  assert.equal(fs.existsSync(configFileFor(dir)), false, 'failed browser-use apply must not create config.toml');
+
+  // An unrecognized browser-service.mjs layout fails without modifying any file or creating a backup.
+  const unsupported = '// different minified layout from a future Browser plugin\nconst nothing = true;\n';
+  const browserPath = writeBrowserService(dir, unsupported);
+  result = runCli('apply', dir, ['--browser-use']);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Browser 插件版本可能已变化/);
+  assert.equal(fs.readFileSync(browserPath, 'utf8'), unsupported);
+  const snapshotDirs = fs.readdirSync(path.dirname(dir)).filter(name => name.startsWith(path.basename(dir) + '-snapshot-'));
+  assert.equal(snapshotDirs.length, 0, 'failed patch must clean up the empty safety snapshot');
 });

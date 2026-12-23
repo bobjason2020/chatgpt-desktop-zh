@@ -6,15 +6,19 @@
 // Features:
 //   --zh                  bundled Simplified Chinese UI (offline Statsig layer)
 //   --computer-use        native Windows Computer Use gates + user environment flag
+//   --browser-use         offline-safe fallback for Browser plugin extension discovery
+//                         (patches the cached browser-service.mjs, reversible)
 //   --remote-connections  desktop SSH/Remote connections switch in config.toml
 //                         ([features].remote_connections = true)
 //
 // IMPORTANT: completely quit Codex before changing features. Chromium's
-// LocalStorage LevelDB is single-writer and config.toml should not be edited
-// while the app is running.
+// LocalStorage LevelDB is single-writer, config.toml should not be edited
+// while the app is running, and the cached Browser plugin script is loaded by
+// node_repl when a conversation starts.
 //
-// Tested with OpenAI.Codex 26.1215.4371.0 x64 (Statsig features) and
-// 26.1215.5372.0 x64 (remote_connections switch). See README.md.
+// Tested with OpenAI.Codex 26.1215.4371.0 x64 (Statsig features),
+// 26.1215.5372.0 x64 (remote_connections switch) and 26.1218.5643.0 x64
+// (browser-use, Browser plugin 26.1218.42203). See README.md.
 
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
@@ -26,7 +30,20 @@ import os from 'node:os';
 export const FEATURES = Object.freeze({
   ZH: 'zh',
   COMPUTER_USE: 'computer-use',
+  BROWSER_USE: 'browser-use',
   REMOTE_CONNECTIONS: 'remote-connections',
+});
+
+// The cached Browser plugin's browser-service.mjs performs extension discovery
+// by calling getInfo() on the Edge/Chrome extension pipe with a 5s timeout.
+// In offline/blocked-Statsig environments the extension's getInfo() can await
+// Statsig initialization forever, so discovery returns an empty browser list.
+// Patch PC() to retry with the extension's immediate tab-mention-only payload
+// and fill the small set of extension metadata fields needed by the runtime.
+export const BROWSER = Object.freeze({
+  MARKER: 'browser light backend info',
+  ORIGINAL: 'async function PC(e,t,r){let n=await D1(t.getInfo(),AC,"browser backend info",{reason:"browser_connect_failed",stage:"connect"}),o=await pne(n,e).catch(a=>(it(a),n)),i=await _Be(e,o,{isFullCdpEnabled:r==null?void 0:()=>r.isFullCdpEnabled()});return rI(e,i)}',
+  PATCHED: 'async function PC(e,t,r){let n;try{n=await D1(t.getInfo(),AC,"browser backend info",{reason:"browser_connect_failed",stage:"connect"})}catch(a){n=await D1(t.sendSessionRequest("getInfo",{tabMentionProviderOnly:!0}),AC,"browser light backend info",{reason:"browser_connect_failed",stage:"connect"});n={...n,cdpTimingVersion:2,cursorTimingVersion:1,blobDownloadsSupported:!0,apiSupportOverrides:{"BrowserUser.getTabContext":!0},agentRequestHeaderEnabled:!1,requestHeadersVersion:1,capabilities:{browser:[],tab:[]}}}let o=await pne(n,e).catch(a=>(it(a),n)),i=await _Be(e,o,{isFullCdpEnabled:r==null?void 0:()=>r.isFullCdpEnabled()});return rI(e,i)}',
 });
 
 export const CONFIG = Object.freeze({
@@ -59,36 +76,119 @@ export function defaultConfigPath(home = os.homedir(), codexHome = process.env.C
   return path.join(codexHome || path.join(home, '.codex'), 'config.toml');
 }
 
+export function defaultBrowserCacheRoot(home = os.homedir(), codexHome = process.env.CODEX_HOME) {
+  return path.join(codexHome || path.join(home, '.codex'), 'plugins', 'cache', 'openai-bundled', 'browser');
+}
+
+function compareVersionNames(a, b) {
+  const pa = (String(a).match(/\d+/g) || []).map(Number);
+  const pb = (String(b).match(/\d+/g) || []).map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff) return diff;
+  }
+  return String(a).localeCompare(String(b));
+}
+function searchBrowserServiceInRoot(root) {
+  if (!root) return null;
+  let stat;
+  try { stat = fs.statSync(root); } catch { return null; }
+  if (stat.isFile()) return root;
+  if (!stat.isDirectory()) return null;
+  const direct = path.join(root, 'scripts', 'browser-service.mjs');
+  if (fs.existsSync(direct)) return direct;
+  let entries = [];
+  try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { return null; }
+  const versions = entries
+    .filter(e => (e.isDirectory() || e.isSymbolicLink()) && e.name !== 'latest' && !e.name.startsWith('.'))
+    .map(e => e.name)
+    .sort(compareVersionNames)
+    .reverse();
+  for (const version of versions) {
+    const candidate = path.join(root, version, 'scripts', 'browser-service.mjs');
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  const latest = path.join(root, 'latest', 'scripts', 'browser-service.mjs');
+  return fs.existsSync(latest) ? latest : null;
+}
+
+/** Locate the cached Browser plugin's browser-service.mjs. Returns null when absent. */
+export function findBrowserServicePath(explicit, home = os.homedir(), codexHome = process.env.CODEX_HOME) {
+  if (explicit) {
+    const resolved = path.resolve(explicit);
+    return searchBrowserServiceInRoot(resolved) || resolved;
+  }
+  return searchBrowserServiceInRoot(defaultBrowserCacheRoot(home, codexHome));
+}
+
+export function isBrowserUsePatched(source) {
+  return typeof source === 'string' && source.includes(BROWSER.PATCHED);
+}
+
+/** Pure, idempotent text patch for browser-service.mjs. */
+export function patchBrowserUseService(source) {
+  if (typeof source !== 'string') throw new Error('browser-service.mjs 内容不是文本');
+  if (isBrowserUsePatched(source)) return { changed: false, source };
+  if (source.includes(BROWSER.MARKER)) {
+    throw new Error('browser-service.mjs 里已有未知来源的离线兜底标记，无法安全覆盖');
+  }
+  const count = source.split(BROWSER.ORIGINAL).length - 1;
+  if (count !== 1) {
+    throw new Error(`Browser 插件版本可能已变化：预期补丁位置出现 ${count} 处（需要恰好 1 处）`);
+  }
+  return { changed: true, source: source.replace(BROWSER.ORIGINAL, BROWSER.PATCHED) };
+}
+
+/** Pure, idempotent reverse of patchBrowserUseService. */
+export function unpatchBrowserUseService(source) {
+  if (typeof source !== 'string') throw new Error('browser-service.mjs 内容不是文本');
+  if (!source.includes(BROWSER.PATCHED)) {
+    if (source.includes(BROWSER.MARKER)) {
+      throw new Error('browser-service.mjs 里的离线兜底标记不是本工具写入的格式，无法安全还原');
+    }
+    return { changed: false, source };
+  }
+  const count = source.split(BROWSER.PATCHED).length - 1;
+  if (count !== 1) {
+    throw new Error(`browser-service.mjs 里发现 ${count} 处本工具补丁，无法安全还原`);
+  }
+  return { changed: true, source: source.replace(BROWSER.PATCHED, BROWSER.ORIGINAL) };
+}
+
 const HELP = `Codex 桌面端可选本地增强（Windows）
 
 用法：
   node tools/codex-local-features.mjs status
   node tools/codex-local-features.mjs apply  --zh
   node tools/codex-local-features.mjs apply  --computer-use
+  node tools/codex-local-features.mjs apply  --browser-use
   node tools/codex-local-features.mjs apply  --remote-connections
-  node tools/codex-local-features.mjs apply  --zh --computer-use --remote-connections
+  node tools/codex-local-features.mjs apply  --zh --computer-use --browser-use --remote-connections
   node tools/codex-local-features.mjs remove --zh
   node tools/codex-local-features.mjs remove --computer-use
+  node tools/codex-local-features.mjs remove --browser-use
   node tools/codex-local-features.mjs remove --remote-connections
   node tools/codex-local-features.mjs restore
 
 说明：
   apply   启用指定功能；不关闭其他已启用的本地功能。可同时给多个开关。
   remove  只关闭指定功能；其他项保持原状。--remote-connections 会恢复该配置项在首次由本工具接管前的值。
-  restore 关闭全部本地增强，并恢复首次修改前的原始评估缓存、用户环境变量与 remote_connections 配置。
+  restore 关闭全部本地增强，并恢复首次修改前的原始评估缓存、用户环境变量、Browser 插件缓存与 remote_connections 配置。
   status  查看本地覆盖、原始备份及有效状态（也需要先退出 Codex）。
 
 功能：
   --zh                  原版内置简体中文界面（Statsig 缓存）
   --computer-use        Windows 原生 Computer Use 门控及用户环境变量
+  --browser-use         Edge/Chrome 扩展网页接管离线兜底（可逆修补 Browser 插件缓存）
   --remote-connections  config.toml 中的 [features].remote_connections = true（SSH / Remote 连接开关）
 
 运行前必须从托盘/任务栏完全退出 Codex。脚本只改当前用户的 Codex 应用缓存与配置，
-不修改 WindowsApps 中的任何文件，也不需要管理员权限。
+不修改 WindowsApps 中的任何文件、Edge/Chrome 扩展或其用户数据，也不需要管理员权限。
 
 高级选项：
   --db <leveldb目录>       指定渲染进程 Local Storage 的 LevelDB 目录
   --config <config.toml>   指定 Codex 配置文件（默认 %USERPROFILE%\\.codex\\config.toml）
+  --browser-service <路径> 指定 Browser 插件的 browser-service.mjs 或其缓存目录
   --level-module <目录>    指定 classic-level 模块的位置
   --backup-dir <目录>      指定本次文件级快照的位置
   --cache-key <名称>       有多个 Statsig 评估缓存时明确选择
@@ -102,12 +202,13 @@ export function parseCli(argv) {
     const arg = rest[i];
     if (arg === '--zh') opts.features.add(FEATURES.ZH);
     else if (arg === '--computer-use') opts.features.add(FEATURES.COMPUTER_USE);
+    else if (arg === '--browser-use' || arg === '--browser') opts.features.add(FEATURES.BROWSER_USE);
     else if (arg === '--remote-connections') opts.features.add(FEATURES.REMOTE_CONNECTIONS);
     else if (arg === '--no-env') opts.manageEnv = false;
-    else if (['--db', '--level-module', '--backup-dir', '--cache-key', '--config'].includes(arg)) {
+    else if (['--db', '--level-module', '--backup-dir', '--cache-key', '--config', '--browser-service'].includes(arg)) {
       const value = rest[++i];
       if (!value || value.startsWith('--')) throw new Error(`${arg} 需要一个值`);
-      const key = { '--db': 'dbPath', '--level-module': 'levelModule', '--backup-dir': 'backupDir', '--cache-key': 'cacheKey', '--config': 'configPath' }[arg];
+      const key = { '--db': 'dbPath', '--level-module': 'levelModule', '--backup-dir': 'backupDir', '--cache-key': 'cacheKey', '--config': 'configPath', '--browser-service': 'browserServicePath' }[arg];
       opts[key] = value;
     } else if (arg === '--help' || arg === '-h') opts.command = 'help';
     else throw new Error(`未知参数：${arg}`);
@@ -240,7 +341,7 @@ function findLevelModule(explicit) {
   return found;
 }
 
-function takeRawSnapshot(dbPath, backupRoot, configPath) {
+function takeRawSnapshot(dbPath, backupRoot, configPath, browserServicePath) {
   let backupDir = backupRoot;
   for (let suffix = 2; fs.existsSync(backupDir) && fs.readdirSync(backupDir).length > 0; suffix++) backupDir = `${backupRoot}-${suffix}`;
   fs.mkdirSync(backupDir, { recursive: true });
@@ -257,11 +358,24 @@ function takeRawSnapshot(dbPath, backupRoot, configPath) {
     }
   }
   let configCopied = false;
-  if (configPath && fs.existsSync(configPath)) {
+  if (configPath && fs.existsSync(configPath) && fs.statSync(configPath).isFile()) {
     fs.copyFileSync(configPath, path.join(backupDir, 'config.toml'));
     configCopied = true;
   }
-  return { backupDir, copied, configCopied };
+  let browserServiceCopied = false;
+  let browserServiceFile = null;
+  if (browserServicePath && fs.existsSync(browserServicePath)) {
+    try {
+      if (fs.statSync(browserServicePath).isFile()) {
+        browserServiceFile = path.join(backupDir, 'browser-service.mjs');
+        fs.copyFileSync(browserServicePath, browserServiceFile);
+        browserServiceCopied = true;
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  return { backupDir, copied, configCopied, browserServiceCopied, browserServiceFile };
 }
 
 function selectEvaluation(entries, requestedKey) {
@@ -447,14 +561,20 @@ export function setRemoteConnectionsConfig(raw, value) {
 }
 
 function featureLabels(set) {
-  const labels = { [FEATURES.ZH]: '汉化', [FEATURES.COMPUTER_USE]: 'Computer Use', [FEATURES.REMOTE_CONNECTIONS]: 'SSH 远程连接' };
+  const labels = {
+    [FEATURES.ZH]: '汉化',
+    [FEATURES.COMPUTER_USE]: 'Computer Use',
+    [FEATURES.BROWSER_USE]: 'Edge 浏览器接管',
+    [FEATURES.REMOTE_CONNECTIONS]: 'SSH 远程连接',
+  };
   return [...set].map(x => labels[x] || x);
 }
-function describeState(evaluation, remoteConnections = { enabled: false, source: 'none' }) {
+function describeState(evaluation, remoteConnections = { enabled: false, source: 'none' }, browserUse = { enabled: false, source: 'none' }) {
   if (!evaluation) {
     return {
       zh: { enabled: false, source: 'none' },
       computerUse: { enabled: false, source: 'none' },
+      browserUse,
       remoteConnections,
     };
   }
@@ -463,6 +583,7 @@ function describeState(evaluation, remoteConnections = { enabled: false, source:
   return {
     zh: { enabled: zhEnabled, source: isZhOverride(evaluation) ? 'local-override' : zhEnabled ? 'original-cache' : 'none' },
     computerUse: { enabled: cuEnabled, source: isCuOverride(evaluation) ? 'local-override' : cuEnabled ? 'original-cache' : 'none' },
+    browserUse,
     remoteConnections,
   };
 }
@@ -472,13 +593,32 @@ export async function run(argv, io = console) {
   try { opts = parseCli(argv); } catch (error) { io.error(error.message + '\n'); io.error(HELP); return 2; }
   if (opts.command === 'help' || ['--help', '-h'].includes(opts.command)) { io.log(HELP); return 0; }
   if (!['status', 'apply', 'remove', 'restore'].includes(opts.command)) { io.error(`未知命令：${opts.command}\n`); io.error(HELP); return 2; }
-  const switchHint = '--zh、--computer-use 或 --remote-connections';
+  const switchHint = '--zh、--computer-use、--browser-use 或 --remote-connections';
   if (opts.command === 'apply' && opts.features.size === 0) { io.error(`apply 至少指定 ${switchHint}。\n`); return 2; }
   if (opts.command === 'remove' && opts.features.size === 0) { io.error(`remove 至少指定 ${switchHint}。\n`); return 2; }
   if (opts.command === 'restore' && opts.features.size > 0) { io.error('restore 不接受功能开关；直接运行 restore 即可。\n'); return 2; }
 
   const dbPath = path.resolve(opts.dbPath || defaultDatabasePath());
   const configPath = path.resolve(opts.configPath || defaultConfigPath());
+  const browserCacheRoot = defaultBrowserCacheRoot();
+  let browserServicePath = null;
+  let browserServiceRaw = null;
+  let browserServiceExists = false;
+  let browserServiceReadError = null;
+  try {
+    browserServicePath = findBrowserServicePath(opts.browserServicePath);
+    if (browserServicePath && fs.existsSync(browserServicePath) && fs.statSync(browserServicePath).isFile()) {
+      browserServiceRaw = fs.readFileSync(browserServicePath, 'utf8');
+      browserServiceExists = true;
+    }
+  } catch (error) {
+    browserServiceReadError = error.message;
+  }
+  const browserSwitchRequested = opts.features.has(FEATURES.BROWSER_USE);
+  if (browserSwitchRequested && (opts.command === 'apply' || opts.command === 'remove') && !browserServiceExists) {
+    io.error(`找不到或无法读取 Browser 插件缓存：${browserServicePath || browserCacheRoot}\n请先正常启动一次 Codex，等 Browser 插件完成缓存后再完全退出重试；也可用 --browser-service 指定 browser-service.mjs。${browserServiceReadError ? `\n原因：${browserServiceReadError}` : ''}`);
+    return 2;
+  }
   if (!fs.existsSync(dbPath)) {
     io.error(`找不到 Codex 的渲染进程缓存目录：${dbPath}\n请先正常启动一次原版 Codex，让它生成 Local Storage 缓存，再完全退出后运行。`);
     return 2;
@@ -498,7 +638,7 @@ export async function run(argv, io = console) {
   // Take a file-level safety snapshot before opening a writable LevelDB (it may compact files on open).
   let rawSnapshot = null;
   if (opts.command !== 'status') {
-    try { rawSnapshot = takeRawSnapshot(dbPath, backupRoot, configPath); } catch (error) { io.error(`无法创建备份快照：${error.message}`); return 1; }
+    try { rawSnapshot = takeRawSnapshot(dbPath, backupRoot, configPath, browserServiceExists ? browserServicePath : null); } catch (error) { io.error(`无法创建备份快照：${error.message}`); return 1; }
   }
 
   let db;
@@ -592,6 +732,8 @@ export async function run(argv, io = console) {
     if (isZhOverride(currentEvaluation)) managed.add(FEATURES.ZH);
     if (isCuOverride(currentEvaluation)) managed.add(FEATURES.COMPUTER_USE);
     const managedEval = new Set(managed);
+    const browserPatched = browserServiceExists && isBrowserUsePatched(browserServiceRaw);
+    if (browserPatched) managed.add(FEATURES.BROWSER_USE);
     const savedRc = savedBackup?.config?.remoteConnections;
     const rcBaseline = savedRc && typeof savedRc === 'object' && typeof savedRc.existed === 'boolean'
       ? { existed: savedRc.existed, value: savedRc.existed ? savedRc.value === true : null }
@@ -606,6 +748,9 @@ export async function run(argv, io = console) {
       configPath,
       present: currentRc.exists,
       value: currentRc.exists ? currentRc.value : null,
+    }, {
+      enabled: browserPatched,
+      source: browserPatched ? 'local-override' : 'none',
     });
 
     if (opts.command === 'status') {
@@ -621,6 +766,11 @@ export async function run(argv, io = console) {
           path: configPath,
           exists: configExists,
           remoteConnections: { present: currentRc.exists, value: currentRc.exists ? currentRc.value : null },
+        },
+        browserService: {
+          path: browserServicePath,
+          exists: browserServiceExists,
+          patched: browserPatched,
         },
         userEnvironment: {
           name: CACHE.ENV_NAME,
@@ -639,9 +789,27 @@ export async function run(argv, io = console) {
       desired = new Set();
     }
 
+    // Browser plugin cache patch target. Compute the new text before any
+    // mutation so an unsupported Browser plugin version fails cleanly without
+    // leaving the other stores half-updated.
+    const wantBrowserUse = desired.has(FEATURES.BROWSER_USE);
+    let browserNewRaw = null;
+    if (browserServiceExists && browserPatched !== wantBrowserUse) {
+      let patched;
+      try {
+        patched = wantBrowserUse ? patchBrowserUseService(browserServiceRaw) : unpatchBrowserUseService(browserServiceRaw);
+      } catch (error) {
+        io.error(`无法${wantBrowserUse ? '启用' : '关闭'} Browser 插件离线兜底：${error.message}`);
+        return 1;
+      }
+      if (patched.changed) browserNewRaw = patched.source;
+    }
+    const browserNeedsWrite = browserNewRaw !== null;
+
     // The Statsig cache only carries zh and computer-use. remote-connections
-    // lives in config.toml and is handled separately below.
-    const evalFeatures = new Set([...desired].filter(f => f !== FEATURES.REMOTE_CONNECTIONS));
+    // lives in config.toml and browser-use lives in the cached Browser plugin
+    // script; both are handled separately below.
+    const evalFeatures = new Set([...desired].filter(f => f !== FEATURES.REMOTE_CONNECTIONS && f !== FEATURES.BROWSER_USE));
     const desiredMaterialized = [...evalFeatures].every(f => f === FEATURES.ZH
       ? isZhOverride(currentEvaluation) && isZhEffectivelyEnabled(currentEvaluation)
       : isCuOverride(currentEvaluation) && isCuEffectivelyEnabled(currentEvaluation));
@@ -687,7 +855,7 @@ export async function run(argv, io = console) {
     const backupNeedsEnv = opts.manageEnv && desired.has(FEATURES.COMPUTER_USE) && savedBackup && !(savedBackup.env && Object.hasOwn(savedBackup.env, envName));
     const backupNeedsRc = rcRecordBaseline !== null;
 
-    if (!evalNeedsChange && !rcNeedsWrite && !envNeedsChange && !backupNeedsEnv && !backupNeedsRc) {
+    if (!evalNeedsChange && !rcNeedsWrite && !envNeedsChange && !backupNeedsEnv && !backupNeedsRc && !browserNeedsWrite) {
       if (rawSnapshot) fs.rmSync(rawSnapshot.backupDir, { recursive: true, force: true });
       io.log(opts.command === 'restore' ? '已是原始状态，无需修改。' : `已就绪：${featureLabels(desired).join('、') || '（无）'}，无需修改。`);
       return 0;
@@ -710,11 +878,16 @@ export async function run(argv, io = console) {
         configRaw = newRaw;
         configExists = true;
       }
+      if (browserNeedsWrite) fs.writeFileSync(browserServicePath, browserNewRaw, 'utf8');
       if (opts.manageEnv && envRelevant && currentEnv !== baselineEnv) writeUserEnv(envName, baselineEnv);
       io.log('已恢复首次修改前的原始缓存，并移除本工具添加的本地增强。');
       io.log(`原始状态：${baselineRaw === null ? '缓存条目不存在（应用默认）' : '保留的原始 Statsig 评估缓存'}`);
       const finalRc = configRaw === null ? false : parseRemoteConnectionsConfig(configRaw).value === true;
-      io.log(`生效功能：汉化=${isZhEffectivelyEnabled(baselineEvaluation)}；Computer Use=${isCuEffectivelyEnabled(baselineEvaluation)}；SSH 远程连接=${finalRc}`);
+      const finalBrowser = browserServiceExists && browserNeedsWrite
+        ? isBrowserUsePatched(fs.readFileSync(browserServicePath, 'utf8'))
+        : browserPatched;
+      if (browserServiceExists && finalBrowser) throw new Error('写入校验失败：Browser 插件离线兜底未还原');
+      io.log(`生效功能：汉化=${isZhEffectivelyEnabled(baselineEvaluation)}；Computer Use=${isCuEffectivelyEnabled(baselineEvaluation)}；SSH 远程连接=${finalRc}；Edge 浏览器接管=${finalBrowser}`);
       if (rawSnapshot) io.log(`本次修改前的文件级快照：${rawSnapshot.backupDir}`);
       return 0;
     }
@@ -762,6 +935,10 @@ export async function run(argv, io = console) {
       if (backupNeedsRc) savedBackup.config = { ...(savedBackup.config || {}), remoteConnections: rcRecordBaseline };
       await db.put(backupKey, encodeLocalStorage(savedBackup));
     }
+    if (browserNeedsWrite) {
+      mutated = true;
+      fs.writeFileSync(browserServicePath, browserNewRaw, 'utf8');
+    }
     if (opts.manageEnv && envNeedsChange) {
       mutated = true;
       writeUserEnv(envName, desiredEnv);
@@ -783,13 +960,20 @@ export async function run(argv, io = console) {
         : !finalRcState.exists;
       if (!ok) throw new Error('写入校验失败：remote_connections 未恢复到原始状态');
     }
+    let finalBrowserPatched = browserPatched;
+    if (browserServiceExists) {
+      try { finalBrowserPatched = isBrowserUsePatched(fs.readFileSync(browserServicePath, 'utf8')); }
+      catch (error) { throw new Error(`写入校验失败：无法读取 Browser 插件缓存：${error.message}`); }
+      if (wantBrowserUse && !finalBrowserPatched) throw new Error('写入校验失败：Browser 插件离线兜底未生效');
+      if (!wantBrowserUse && managed.has(FEATURES.BROWSER_USE) && finalBrowserPatched) throw new Error('写入校验失败：Browser 插件离线兜底未还原');
+    }
 
     io.log(`${opts.command === 'apply' ? '已启用' : '已更新'}：${featureLabels(desired).join('、')}`);
-    io.log(`汉化=${isZhEffectivelyEnabled(verified)}；Computer Use=${isCuEffectivelyEnabled(verified)}；SSH 远程连接=${finalRcState.value === true}`);
+    io.log(`汉化=${isZhEffectivelyEnabled(verified)}；Computer Use=${isCuEffectivelyEnabled(verified)}；SSH 远程连接=${finalRcState.value === true}；Edge 浏览器接管=${finalBrowserPatched}`);
     if (opts.manageEnv) io.log(`用户环境变量 ${envName}=${desiredEnv ?? '（未设置）'}`);
     io.log(`本次修改前的文件级快照：${rawSnapshot.backupDir}`);
     if (!desired.has(FEATURES.ZH)) io.log('提示：未启用汉化，界面语言将取决于原版设置/原始缓存。');
-    io.log('下一步：从原来的开始菜单入口正常打开 Codex；Computer Use 与 SSH 远程连接请新建或重新打开会话再测试。');
+    io.log('下一步：从原来的开始菜单入口正常打开 Codex；Computer Use、SSH 远程连接与 Edge 浏览器接管请新建或重新打开会话再测试。');
     return 0;
   } catch (error) {
     io.error(`操作失败：${error?.message || error}`);

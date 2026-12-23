@@ -2,7 +2,7 @@
 
 本文记录最初的 CDP 汉化方法：它在 `OpenAI.Codex 26.1212.4238.0`（x64，Microsoft Store 版 ChatGPT 桌面端）上实际验证成功，只写当前用户下的原版渲染进程 localStorage，不修改安装包。
 
-> **更新（2026-12-19）**：现在推荐使用免调试端口的离线统一管理器 [`tools/codex-local-features.mjs`](../tools/codex-local-features.mjs)，可独立选择 `--zh`、`--computer-use` 与 `--remote-connections`，并保留原始基线、精确恢复。其中 `--zh` / `--computer-use` 管理本文所述 Statsig 缓存；`--remote-connections` 管理 `config.toml` 中桌面端读取的 `[features].remote_connections` 开关（见 [SSH 远程连接开关说明](remote-connections.md)）。本文的 Statsig 原理和旧 CDP 工具 `enable-zh.mjs` 继续保留兼容；Computer Use 门控与 GitHub 对照见 [Computer Use 修复记录](computer-use-fix.md)。
+> **更新（2026-12-24）**：现在推荐使用免调试端口的离线统一管理器 [`tools/codex-local-features.mjs`](../tools/codex-local-features.mjs)，可独立选择 `--zh`、`--computer-use`、`--browser-use` 与 `--remote-connections`，并保留原始基线、精确恢复。其中 `--zh` / `--computer-use` 管理本文所述 Statsig 缓存；`--browser-use` 独立可逆地修补 Browser 插件缓存脚本 `browser-service.mjs`，解决离线 Statsig 导致 Edge/Chrome 扩展发现卡死的问题（见 [Edge / Chrome 浏览器接管离线兜底](browser-use.md)）；`--remote-connections` 管理 `config.toml` 中桌面端读取的 `[features].remote_connections` 开关（见 [SSH 远程连接开关说明](remote-connections.md)）。本文的 Statsig 原理和旧 CDP 工具 `enable-zh.mjs` 继续保留兼容；Computer Use 门控与 GitHub 对照见 [Computer Use 修复记录](computer-use-fix.md)。
 
 ## 1. 三个关键事实
 
