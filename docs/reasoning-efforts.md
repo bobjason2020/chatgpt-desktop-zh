@@ -72,4 +72,4 @@ node tools/codex-local-features.mjs restore
 - 依赖桌面端 `[desktop]` 隐藏设置键名与模型目录的 `supported_reasoning_levels`；官方升级后若调整设置名、默认值或模型支持列表，需要重新从对应版本的 `app.asar` / `webview.asar` 核对。
 - 若当前模型不支持 `max` / `ultra`，或第三方 provider 不接受对应的 `reasoning.effort` 值，选择器可能不显示该档位或请求被上游拒绝；本功能不伪造模型能力，也不修改 provider、模型名、模型目录缓存或 `model_reasoning_effort` 默认值。
 - `enabled-reasoning-efforts` 必须是字符串数组，`show-ultra-in-model-picker-slider` 必须是 `true` / `false`；若原文件用了内联表 `desktop = { ... }`、值类型不对、重复键或重复 `[desktop]` 表，管理器会拒绝自动编辑并报告，请先整理配置后再试。
-- 其他说明见根目录 [README](../README.md)、[SSH 远程连接开关说明](remote-connections.md)、[Edge / Chrome 浏览器接管离线兜底](browser-use.md) 与 [Computer Use 修复记录](computer-use-fix.md)。
+- 其他说明见根目录 [中文 README](../README.zh-CN.md)、[SSH 远程连接开关说明](remote-connections.md)、[Edge / Chrome 浏览器接管离线兜底](browser-use.md) 与 [Computer Use 修复记录](computer-use-fix.md)。

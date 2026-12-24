@@ -63,4 +63,4 @@ node tools/codex-local-features.mjs restore
 
 - 该键是桌面端内部开关，未在官方文档中承诺稳定；应用升级后若代码改变，需要重新从对应版本的 `webview.asar` 核对。
 - 只负责该本地开关，不涉及账号登录、官方 Cloud、远程控制授权（remote control）或绕过任何订阅/权限。
-- 其他说明见根目录 [README](../README.md) 与 [Computer Use 修复记录](computer-use-fix.md)。
+- 其他说明见根目录 [中文 README](../README.zh-CN.md) 与 [Computer Use 修复记录](computer-use-fix.md)。

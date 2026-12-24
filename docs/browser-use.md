@@ -89,4 +89,4 @@ node tools/codex-local-features.mjs restore
 - 依赖 Edge/Chrome 的 ChatGPT 扩展已安装启用、本机消息宿主已正确注册。扩展缺失或宿主注册损坏时，本功能不修复扩展安装，也不会把扩展替换成其他浏览器后端。
 - 不绕过 Codex 的站点访问审批、确认弹窗、敏感操作确认或其他权限检查；只修复“离线 Statsig 导致扩展 `getInfo` 卡死，使浏览器在发现阶段被丢弃”的问题。
 - 不修改账号、订阅、provider 或 API Key，不启用需要 ChatGPT 登录/Statsig 门控的应用内 Browser、Cloud 或远程控制功能。
-- 其他说明见根目录 [README](../README.md)、[技术原理](how-it-works.md) 与 [Computer Use 修复记录](computer-use-fix.md)。
+- 其他说明见根目录 [中文 README](../README.zh-CN.md)、[技术原理](how-it-works.md) 与 [Computer Use 修复记录](computer-use-fix.md)。
