@@ -120,8 +120,13 @@ async function waitForReady(cdp, timeoutMs = 90000) {
 }
 
 function looksChinese(state) {
-  const beginning = (state.text || '').slice(0, 450);
-  return state.lang?.toLowerCase().startsWith('zh') && ['文件', '新聊天', '插件'].every(word => beginning.includes(word));
+  const beginning = (state.text || '').slice(0, 600);
+  // The in-window menu bar is native (not always part of webview body text), so
+  // accept any two well-known Codex sidebar/settings words instead of requiring
+  // the File menu label. document.documentElement.lang alone is not enough
+  // because the locale provider sets it even when messages fall back to English.
+  const words = ['文件', '新聊天', '插件', '项目', '更多', '设置', '常规', '语言'];
+  return state.lang?.toLowerCase().startsWith('zh') && words.filter(word => beginning.includes(word)).length >= 2;
 }
 
 const applyExpression = `(() => {

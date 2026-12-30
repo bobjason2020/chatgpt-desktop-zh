@@ -3,6 +3,8 @@
 本文记录最初的 CDP 汉化方法：它在 `OpenAI.Codex 26.1212.4238.0`（x64，Microsoft Store 版 ChatGPT 桌面端）上实际验证成功，只写当前用户下的原版渲染进程 localStorage，不修改安装包。
 
 > **更新（2026-12-24）**：现在推荐使用免调试端口的离线统一管理器 [`tools/codex-local-features.mjs`](../tools/codex-local-features.mjs)，可独立选择 `--zh`、`--computer-use`、`--browser-use`、`--reasoning-efforts` 与 `--remote-connections`，并保留原始基线、精确恢复。其中 `--zh` / `--computer-use` 管理本文所述 Statsig 缓存；`--browser-use` 独立可逆地修补 Browser 插件缓存脚本 `browser-service.mjs`，解决离线 Statsig 导致 Edge/Chrome 扩展发现卡死的问题（见 [Edge / Chrome 浏览器接管离线兜底](browser-use.md)）；`--reasoning-efforts` 管理 `config.toml` 中桌面端读取的 `[desktop]` 思考强度选项（见 [思考强度选项（max / ultra 等）](reasoning-efforts.md)）；`--remote-connections` 管理 `config.toml` 中桌面端读取的 `[features].remote_connections` 开关（见 [SSH 远程连接开关说明](remote-connections.md)）。本文的 Statsig 原理和旧 CDP 工具 `enable-zh.mjs` 继续保留兼容；Computer Use 门控与 GitHub 对照见 [Computer Use 修复记录](computer-use-fix.md)。
+>
+> **更新（2026-12-30）**：`--zh` 支持跨包、跨版本自动适配。管理器不再写死 `OpenAI.Codex_2p2nqsd0c76g0` 或 26.1215/26.1218：它枚举所有 `OpenAI.Codex*` 包（含 `OpenAI.CodexBeta`、未来同前缀包）以及 `%APPDATA%\Codex` 回退目录的 Local Storage leveldb，在临时副本上探测 Statsig 条目并选择真正有数据的那个（`--package` / `--db` 可手工指定）。写入前还会流式扫描已安装包的 `webview.asar`（旧布局为 `app.asar`）确认 `enable_i18n` 与 layer `72216192` 仍存在，机制变化时在写入前报错。全新离线环境没有 `statsig.cached.evaluations.<hash>` 时，`apply --zh` 会在确认没有任何 `ChatGPT` / `Codex` 进程后，通过 `Invoke-CommandInDesktopPackage` 用临时本机回环调试端口启动一次原版，让原版 Statsig 客户端计算真实缓存键并调用本文第 2 节的写入逻辑（与 `enable-zh.mjs` 相同），写入/验证后关闭临时实例；`--no-bootstrap` 可关闭该自动步骤。`OpenAI.Codex 26.1218.14179.0` 上已实测包的自动发现、门控探测与中文界面；`OpenAI.CodexBeta 26.727` 未在作者机器上实机复测。
 
 ## 1. 三个关键事实
 
@@ -112,7 +114,7 @@ SDK 还维护 `statsig.last_modified_time.evaluations`，记录各缓存键的�
 3. 用客户端自己的 `dataAdapter._getCacheKey(inst._user)` 计算当前用户的缓存键，并确认 `statsig.stable_id.*` 中确实存在同一 `stableID`。
 4. 如果缓存槽里原先有非本工具写入的值，先把原始缓存和 `statsig.last_modified_time.evaluations` 备份到同源 localStorage 的 `__chatgpt_zh_cache_backup__.<cacheKey>`；如果原本为空，则备份记录为空值。
 5. 通过 `dataAdapter._writeToCache` 写入上面的最小评估，重读验证外层 `stableID` 与 `data` 后，重载页面。
-6. 轮询页面直到 `document.documentElement.lang` 为中文且侧栏/菜单关键控件出现中文（`文件`、`新聊天`、`插件`），同时 Statsig 层为 `enable_i18n=true` 且来源为 `Cache:Recognized`。
+6. 轮询页面直到 `document.documentElement.lang` 为中文且在正文前 600 字内至少出现两个已知中文界面词（`文件`、`新聊天`、`插件`、`项目`、`更多`、`设置`、`常规`、`语言`；纯 `lang` 在消息回退英文时也会被改成中文，不能单独作为依据），同时 Statsig 层为 `enable_i18n=true` 且来源为 `Cache:Recognized`。统一管理器自动取键时即使界面校验未通过，也会在关闭原版后复查 Local Storage：只要评估缓存条目/备份已经写出就继续，并提示用户把应用语言设为简体中文。
 
 再次运行 `apply` 不会覆盖已保存的原始备份，并会保留已有合成缓存里的其他 `feature_gates` / `dynamic_configs` / `layer_configs`（例如统一管理器或 [`repair-computer-use-cache.mjs`](../tools/repair-computer-use-cache.mjs) 补入的 Computer Use 门控），只确保中文语言层存在。旧 CDP 工具的 `restore` 仍以整条原始缓存为单位恢复，因此管理可选功能时应优先用统一管理器的 `remove` / `restore`。
 
@@ -141,7 +143,8 @@ SDK 还维护 `statsig.last_modified_time.evaluations`，记录各缓存键的�
 ## 6. 局限与版本适配
 
 - 使用了未公开的内部接口：Statsig `instances`、`dataAdapter._getCacheKey`、`_writeToCache`、缓存 JSON 格式，以及原版 hooks 的导出。内部结构随版本变化就会失效；脚本会在写入前检查，若找不到所需对象会失败退出。
-- 仅针对当前版本 `72216192` 这个 layer。若未来版本修复为根据 `localeOverride` 直接加载，不要使用本方法；若只是更换 layer ID 或 SDK 缓存结构，需要重新用 DevTools 检查实际读取值与存储形式后再适配。
+- 仅针对 `72216192` 这个 layer。若未来版本修复为根据 `localeOverride` 直接加载，不要使用本方法；统一管理器的门控探测会发现 `enable_i18n` / `72216192` 不再同时存在并在写入前报错；若只是更换 layer ID 或 SDK 缓存结构，需要重新用 DevTools 检查实际读取值与存储形式后再适配。
 - 缓存属于当前 Windows 用户的本地应用资料。退出登录并切换账号、清除应用数据、重装或应用更新后可能需要重新执行 `apply`。
 - 远程 Statsig 以后若成功返回真实评估并覆盖合成缓存，会回到官方下发的值；此时若是官方已开启中文，直接使用即可。
-- 临时 `--remote-debugging-port` 会使本机进程可控制该应用窗口，且 `--remote-allow-origins=*` 放宽了 DevTools 来源检查。脚本只访问回环地址；运行完请从菜单彻底退出调试启动的实例，不要在不受信任的多用户机器上使用。
+- 临时 `--remote-debugging-port` 会使本机进程可控制该应用窗口，且 `--remote-allow-origins=*` 放宽了 DevTools 来源检查。脚本只访问回环地址；运行完请从菜单彻底退出调试启动的实例，不要在不受信任的多用户机器上使用。统一管理器自动取键时会把调试端口绑定在 `127.0.0.1` 的随机空闲端口，写入校验后自动关闭它临时启动的原版；不使用时加 `--no-bootstrap`。
+- 作者机器未安装 `OpenAI.CodexBeta 26.727.4816.0`；该旧包按 Store 包通用规则（包目录/包族名/AppId `App`）自动识别，若其安装包仍含同一门控与 Statsig 缓存机制即可工作，否则会在门控探测或自动取键阶段失败并报告。极端情况（例如某构建完全不初始化 Statsig 客户端）无法用写缓存方式汉化，可改用社区“复制正版包、改包把 `enable_i18n` 默认值改为 true、启动副本”的方案。

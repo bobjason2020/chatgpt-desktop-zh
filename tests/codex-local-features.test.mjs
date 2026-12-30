@@ -8,10 +8,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 
 import {
-  BROWSER, CACHE, FEATURES, REASONING, buildEvaluation, isBrowserUsePatched, isCuEffectivelyEnabled,
-  isCuOverride, isZhEffectivelyEnabled, isZhOverride, parseCli, parseReasoningEffortsConfig,
-  parseRemoteConnectionsConfig, parseTomlStringArray, patchBrowserUseService,
-  setReasoningEffortsConfig, setRemoteConnectionsConfig, unpatchBrowserUseService,
+  BROWSER, CACHE, FEATURES, REASONING, buildEvaluation, discoverCodexDatabases, findInstalledPackage,
+  isBrowserUsePatched, isCuEffectivelyEnabled, isCuOverride, isZhEffectivelyEnabled, isZhOverride,
+  packageFromDbPath, parseCli, parsePackageDirName, parseReasoningEffortsConfig,
+  parseRemoteConnectionsConfig, parseTomlStringArray, patchBrowserUseService, probeI18nBundle,
+  scanFileForPatterns, selectCodexDatabase, setReasoningEffortsConfig, setRemoteConnectionsConfig,
+  unpatchBrowserUseService,
 } from '../tools/codex-local-features.mjs';
 
 const require = createRequire(import.meta.url);
@@ -132,6 +134,13 @@ test('CLI arguments are explicit and reject unknown switches', () => {
   assert.deepEqual([...parseCli(['apply', '--browser']).features], [FEATURES.BROWSER_USE], '--browser is a compatibility alias');
   assert.deepEqual([...parseCli(['apply', '--reasoning']).features], [FEATURES.REASONING_EFFORTS], '--reasoning is a compatibility alias');
   assert.throws(() => parseCli(['apply', '--everything']), /未知参数/);
+  const withPackage = parseCli(['apply', '--zh', '--package', 'OpenAI.CodexBeta', '--no-bootstrap']);
+  assert.equal(withPackage.packageHint, 'OpenAI.CodexBeta');
+  assert.equal(withPackage.autoBootstrap, false);
+  assert.equal(parseCli(['apply', '--zh']).autoBootstrap, true);
+  assert.equal(parseCli(['apply', '--zh']).packageHint, undefined);
+  assert.throws(() => parseCli(['apply', '--zh', '--package']), /需要一个值/);
+  assert.throws(() => parseCli(['apply', '--zh', '--package', '--no-bootstrap']), /需要一个值/);
 });
 
 test('desktop reasoning-effort editor only touches its own keys', () => {
@@ -709,4 +718,202 @@ test('reasoning-efforts respects pre-existing values, fixes partial configs and 
   assert.equal(fs.readFileSync(freshPath, 'utf8'), 'model = "test"\n\n[desktop]\nenabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]\nshow-ultra-in-model-picker-slider = true\n');
   assertOk(runCli('remove', dirFresh, ['--reasoning-efforts']));
   assert.equal(fs.readFileSync(freshPath, 'utf8'), freshConfig);
+});
+
+function fakeStoreDb(localAppData, familyDirName) {
+  const dir = path.join(localAppData, 'Packages', familyDirName, 'LocalCache', 'Roaming', 'Codex', 'web', 'Codex', 'Default', 'Local Storage', 'leveldb');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+function fakeRoamingDb(appData) {
+  const dir = path.join(appData, 'Codex', 'web', 'Codex', 'Default', 'Local Storage', 'leveldb');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+test('auto-discovers Codex packages (retail, Beta, roaming) and picks the cache with Statsig data', async t => {
+  const root = tempDir(t);
+  const localAppData = path.join(root, 'Local');
+  const appData = path.join(root, 'Roaming');
+  const betaDb = fakeStoreDb(localAppData, 'OpenAI.CodexBeta_2p2nqsd0c76g0');
+  const retailDb = fakeStoreDb(localAppData, 'OpenAI.Codex_2p2nqsd0c76g0');
+  const roamingDb = fakeRoamingDb(appData);
+  const zhEval = buildEvaluation(null, new Set([FEATURES.ZH]), 100);
+  await writeDb(betaDb, [
+    [backupKey, encode({ cache: null, meta: null, savedAt: 100 })],
+    [evalKey, encode({ source: 'Network', data: JSON.stringify(zhEval), receivedAt: 100, stableID: 'stable-1' })],
+    [key('statsig.stable_id.123'), encode('stable-1')],
+  ]);
+  await writeDb(retailDb, [[key('statsig.stable_id.456'), encode('stable-2')]]);
+  await writeDb(roamingDb, [[key('statsig.stable_id.789'), encode('stable-3')]]);
+
+  const parsed = parsePackageDirName('OpenAI.CodexBeta_26.727.4816.0_x64__2p2nqsd0c76g0');
+  assert.equal(parsed.packageName, 'OpenAI.CodexBeta');
+  assert.equal(parsed.version, '26.727.4816.0');
+  assert.equal(parsed.packageFamilyName, 'OpenAI.CodexBeta_2p2nqsd0c76g0');
+  assert.equal(parsePackageDirName('OpenAI.CodexBeta_2p2nqsd0c76g0').packageName, 'OpenAI.CodexBeta');
+
+  const discovered = discoverCodexDatabases({ localAppData, appData });
+  assert.equal(discovered.length, 3);
+  const betaCandidate = discovered.find(c => c.dbPath === betaDb);
+  assert.equal(betaCandidate.packageName, 'OpenAI.CodexBeta');
+  assert.equal(betaCandidate.packageFamilyName, 'OpenAI.CodexBeta_2p2nqsd0c76g0');
+  assert.equal(betaCandidate.source, 'store');
+  assert.equal(packageFromDbPath(betaDb).packageName, 'OpenAI.CodexBeta');
+  assert.equal(packageFromDbPath(path.join(root, 'elsewhere', 'leveldb')), null);
+
+  const selection = await selectCodexDatabase({ candidates: discovered, ClassicLevel });
+  assert.equal(selection.chosen.dbPath, betaDb);
+  assert.equal(selection.chosen.hasEvalCache, true);
+  assert.equal(selection.chosen.hasBackupCache, true);
+  assert.equal(selection.chosen.score, 7);
+  assert.equal(selection.candidates.length, 3);
+
+  const retailOnly = await selectCodexDatabase({ candidates: discovered, packageHint: 'OpenAI.Codex', ClassicLevel });
+  assert.equal(retailOnly.chosen.dbPath, retailDb);
+  assert.equal(retailOnly.chosen.hasEvalCache, false);
+  const betaOnly = await selectCodexDatabase({ candidates: discovered, packageHint: 'OpenAI.CodexBeta', ClassicLevel });
+  assert.equal(betaOnly.chosen.dbPath, betaDb);
+  const familyHint = await selectCodexDatabase({ candidates: discovered, packageHint: 'OpenAI.CodexBeta_2p2nqsd0c76g0', ClassicLevel });
+  assert.equal(familyHint.chosen.dbPath, betaDb);
+  await assert.rejects(() => selectCodexDatabase({ candidates: discovered, packageHint: 'OpenAI.CodexCanary', ClassicLevel }), /--package/);
+
+  // Probing works on temporary copies and never touches the originals.
+  const after = await readDb(betaDb);
+  assert.ok(after.has(evalKey.toString('latin1')));
+  assert.ok(after.has(backupKey.toString('latin1')));
+});
+
+test('auto-discovery asks for --package when several packages hold cache data and prefers the single fresh Store package', async t => {
+  const root = tempDir(t);
+  const localAppData = path.join(root, 'Local');
+  const appData = path.join(root, 'Roaming');
+  const retailDb = fakeStoreDb(localAppData, 'OpenAI.Codex_2p2nqsd0c76g0');
+  const betaDb = fakeStoreDb(localAppData, 'OpenAI.CodexBeta_2p2nqsd0c76g0');
+  const ev = buildEvaluation(null, new Set([FEATURES.ZH]), 200);
+  await writeDb(retailDb, [[evalKey, encode({ source: 'Network', data: JSON.stringify(ev), receivedAt: 200, stableID: 'a' })]]);
+  await writeDb(betaDb, [[evalKey, encode({ source: 'Network', data: JSON.stringify(ev), receivedAt: 200, stableID: 'b' })]]);
+  const c1 = discoverCodexDatabases({ localAppData, appData });
+  await assert.rejects(() => selectCodexDatabase({ candidates: c1, ClassicLevel }), /找到多个 Codex 数据目录[\s\S]*--package/);
+  const retail = await selectCodexDatabase({ candidates: c1, packageHint: 'OpenAI.Codex', ClassicLevel });
+  assert.equal(retail.chosen.dbPath, retailDb);
+  const beta = await selectCodexDatabase({ candidates: c1, packageHint: 'OpenAI.CodexBeta', ClassicLevel });
+  assert.equal(beta.chosen.dbPath, betaDb);
+
+  // Fresh offline profiles (empty DBs): one Store package + empty roaming -> Store package is chosen for auto-bootstrap.
+  const root2 = tempDir(t);
+  const local2 = path.join(root2, 'Local');
+  const appData2 = path.join(root2, 'Roaming');
+  const freshStore = fakeStoreDb(local2, 'OpenAI.CodexBeta_2p2nqsd0c76g0');
+  const freshRoaming = fakeRoamingDb(appData2);
+  await writeDb(freshStore, []);
+  await writeDb(freshRoaming, []);
+  const c2 = discoverCodexDatabases({ localAppData: local2, appData: appData2 });
+  assert.equal(c2.length, 2);
+  const freshSel = await selectCodexDatabase({ candidates: c2, ClassicLevel });
+  assert.equal(freshSel.chosen.dbPath, freshStore);
+  assert.equal(freshSel.chosen.hasEvalCache, false);
+  assert.equal(freshSel.chosen.hasBackupCache, false);
+});
+
+test('bundle probe and package lookup adapt to new versions and package names', t => {
+  const root = tempDir(t);
+  const file = path.join(root, 'bundle.bin');
+  fs.writeFileSync(file, Buffer.concat([
+    Buffer.from('x'.repeat(5)), Buffer.from('enable_i18n'), Buffer.from('y'.repeat(17)), Buffer.from('72216192'), Buffer.from('z'),
+  ]));
+  assert.deepEqual(scanFileForPatterns(file, ['enable_i18n', '72216192', 'absent'], { chunkSize: 7 }), [true, true, false]);
+  assert.deepEqual(scanFileForPatterns(file, ['enable_i18n'], { chunkSize: 1 }), [true]);
+
+  const install = path.join(root, 'WindowsApps', 'OpenAI.CodexBeta_26.727.4816.0_x64__2p2nqsd0c76g0');
+  fs.mkdirSync(path.join(install, 'app', 'resources'), { recursive: true });
+  fs.writeFileSync(path.join(install, 'app', 'ChatGPT.exe'), '');
+  fs.writeFileSync(path.join(install, 'app', 'resources', 'webview.asar'), 'no gate here');
+  let probe = probeI18nBundle(install);
+  assert.equal(probe.checked, true);
+  assert.equal(probe.compatible, false);
+  fs.writeFileSync(path.join(install, 'app', 'resources', 'webview.asar'), '...enable_i18n...72216192...');
+  probe = probeI18nBundle(install);
+  assert.equal(probe.compatible, true);
+  assert.match(probe.file, /webview\.asar$/);
+  assert.equal(probeI18nBundle(path.join(root, 'missing')).checked, false);
+
+  // Older layout: the gate lives in app.asar instead of webview.asar.
+  const legacyInstall = path.join(root, 'LegacyApp');
+  fs.mkdirSync(path.join(legacyInstall, 'app', 'resources'), { recursive: true });
+  fs.writeFileSync(path.join(legacyInstall, 'app', 'resources', 'app.asar'), '...enable_i18n...72216192...');
+  assert.equal(probeI18nBundle(legacyInstall).compatible, true);
+
+  // Fake WindowsApps dir: newer version wins and a different publisher is ignored.
+  const apps = path.join(root, 'FakeWindowsApps');
+  for (const version of ['26.727.4816.0', '26.727.10989.0']) {
+    const dir = path.join(apps, `OpenAI.CodexBeta_${version}_x64__2p2nqsd0c76g0`);
+    fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'app', 'ChatGPT.exe'), '');
+  }
+  const other = path.join(apps, 'OpenAI.CodexBeta_26.800.1.0_x64__otherpub12345', 'app');
+  fs.mkdirSync(other, { recursive: true });
+  fs.writeFileSync(path.join(other, 'ChatGPT.exe'), '');
+  const found = findInstalledPackage('OpenAI.CodexBeta', 'OpenAI.CodexBeta_2p2nqsd0c76g0', { windowsAppsDirs: [apps] });
+  assert.equal(found.version, '26.727.10989.0');
+  assert.equal(found.packageFamilyName, 'OpenAI.CodexBeta_2p2nqsd0c76g0');
+  assert.match(found.exePath, /OpenAI\.CodexBeta_26\.727\.10989\.0_x64__2p2nqsd0c76g0/);
+  assert.equal(findInstalledPackage('OpenAI.CodexCanary', null, { windowsAppsDirs: [apps] }), null);
+});
+
+test('CLI without --db auto-discovers an OpenAI.CodexBeta data directory and applies/removes --zh', async t => {
+  const root = tempDir(t);
+  const localAppData = path.join(root, 'Local');
+  const appData = path.join(root, 'Roaming');
+  const betaDb = fakeStoreDb(localAppData, 'OpenAI.CodexBeta_2p2nqsd0c76g0');
+  const originalEval = buildEvaluation({
+    has_updates: true, time: 1, feature_gates: {}, dynamic_configs: {}, layer_configs: {},
+    param_stores: {}, sdk_flags: {}, exposures: {}, extra_original: { keep: true },
+  }, new Set(), 1);
+  await writeDb(betaDb, [
+    [evalKey, encode({ source: 'Network', data: JSON.stringify(originalEval), receivedAt: 1, stableID: 'stable-beta' })],
+    [metaKey, encode({ [evalName]: 1 })],
+    [key('statsig.stable_id.123'), encode('stable-beta')],
+  ]);
+  const configPath = path.join(root, 'config.toml');
+  fs.writeFileSync(configPath, '[desktop]\nlocaleOverride = "zh-CN"\n', 'utf8');
+  const browserPath = path.join(root, 'browser-service.mjs');
+  fs.writeFileSync(browserPath, fakeBrowserServiceSource(), 'utf8');
+  const env = { ...process.env, LOCALAPPDATA: localAppData, APPDATA: appData };
+  const run = args => spawnSync(process.execPath, [
+    cli, ...args, '--config', configPath, '--no-env', '--browser-service', browserPath, '--backup-dir', path.join(root, 'snapshots'),
+  ], { encoding: 'utf8', env });
+
+  let r = run(['apply', '--zh']);
+  assertOk(r);
+  const status = JSON.parse(run(['status']).stdout);
+  assert.equal(status.appCache, betaDb);
+  assert.equal(status.package.name, 'OpenAI.CodexBeta');
+  assert.equal(status.effective.zh.enabled, true);
+  assert.equal(status.effective.zh.source, 'local-override');
+  assert.deepEqual(status.locallyManaged, ['汉化']);
+  assert.equal(status.candidates.length, 1);
+  assert.equal(status.candidates[0].chosen, true);
+  const ev = await evaluationOf(betaDb);
+  assert.equal(isZhEffectivelyEnabled(ev), true);
+  assert.deepEqual(ev.extra_original, { keep: true });
+
+  r = run(['remove', '--zh']);
+  assertOk(r);
+  const restored = await evaluationOf(betaDb);
+  assert.deepEqual(restored.extra_original, { keep: true });
+  assert.equal(isZhEffectivelyEnabled(restored), false);
+
+  // Fresh DB without any Statsig evaluation entry: without bootstrap the error is explicit.
+  const root2 = tempDir(t);
+  const local2 = path.join(root2, 'Local');
+  const freshDb = fakeStoreDb(local2, 'OpenAI.CodexBeta_2p2nqsd0c76g0');
+  await writeDb(freshDb, []);
+  const r2 = spawnSync(process.execPath, [
+    cli, 'apply', '--zh', '--no-bootstrap', '--config', configPath, '--no-env',
+    '--browser-service', browserPath, '--backup-dir', path.join(root2, 'snapshots'),
+  ], { encoding: 'utf8', env: { ...process.env, LOCALAPPDATA: local2, APPDATA: path.join(root2, 'Roaming') } });
+  assert.equal(r2.status, 2);
+  assert.match(r2.stderr, /还没有可用的 Statsig 评估缓存/);
+  assert.match(r2.stderr, /--no-bootstrap/);
 });
