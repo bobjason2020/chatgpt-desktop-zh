@@ -720,8 +720,8 @@ test('reasoning-efforts respects pre-existing values, fixes partial configs and 
   assert.equal(fs.readFileSync(freshPath, 'utf8'), freshConfig);
 });
 
-function fakeStoreDb(localAppData, familyDirName) {
-  const dir = path.join(localAppData, 'Packages', familyDirName, 'LocalCache', 'Roaming', 'Codex', 'web', 'Codex', 'Default', 'Local Storage', 'leveldb');
+function fakeStoreDb(localAppData, familyDirName, appName = 'Codex') {
+  const dir = path.join(localAppData, 'Packages', familyDirName, 'LocalCache', 'Roaming', appName, 'web', 'Codex', 'Default', 'Local Storage', 'leveldb');
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -736,6 +736,7 @@ test('auto-discovers Codex packages (retail, Beta, roaming) and picks the cache 
   const localAppData = path.join(root, 'Local');
   const appData = path.join(root, 'Roaming');
   const betaDb = fakeStoreDb(localAppData, 'OpenAI.CodexBeta_2p2nqsd0c76g0');
+  const canaryDb = fakeStoreDb(localAppData, 'OpenAI.CodexCanary_2p2nqsd0c76g0', 'CodexCanary');
   const retailDb = fakeStoreDb(localAppData, 'OpenAI.Codex_2p2nqsd0c76g0');
   const roamingDb = fakeRoamingDb(appData);
   const zhEval = buildEvaluation(null, new Set([FEATURES.ZH]), 100);
@@ -744,6 +745,7 @@ test('auto-discovers Codex packages (retail, Beta, roaming) and picks the cache 
     [evalKey, encode({ source: 'Network', data: JSON.stringify(zhEval), receivedAt: 100, stableID: 'stable-1' })],
     [key('statsig.stable_id.123'), encode('stable-1')],
   ]);
+  await writeDb(canaryDb, []);
   await writeDb(retailDb, [[key('statsig.stable_id.456'), encode('stable-2')]]);
   await writeDb(roamingDb, [[key('statsig.stable_id.789'), encode('stable-3')]]);
 
@@ -754,11 +756,12 @@ test('auto-discovers Codex packages (retail, Beta, roaming) and picks the cache 
   assert.equal(parsePackageDirName('OpenAI.CodexBeta_2p2nqsd0c76g0').packageName, 'OpenAI.CodexBeta');
 
   const discovered = discoverCodexDatabases({ localAppData, appData });
-  assert.equal(discovered.length, 3);
+  assert.equal(discovered.length, 4);
   const betaCandidate = discovered.find(c => c.dbPath === betaDb);
   assert.equal(betaCandidate.packageName, 'OpenAI.CodexBeta');
   assert.equal(betaCandidate.packageFamilyName, 'OpenAI.CodexBeta_2p2nqsd0c76g0');
   assert.equal(betaCandidate.source, 'store');
+  assert.equal(discovered.find(c => c.dbPath === canaryDb)?.packageName, 'OpenAI.CodexCanary', 'non-Codex userData directory names are discovered too');
   assert.equal(packageFromDbPath(betaDb).packageName, 'OpenAI.CodexBeta');
   assert.equal(packageFromDbPath(path.join(root, 'elsewhere', 'leveldb')), null);
 
@@ -767,7 +770,7 @@ test('auto-discovers Codex packages (retail, Beta, roaming) and picks the cache 
   assert.equal(selection.chosen.hasEvalCache, true);
   assert.equal(selection.chosen.hasBackupCache, true);
   assert.equal(selection.chosen.score, 7);
-  assert.equal(selection.candidates.length, 3);
+  assert.equal(selection.candidates.length, 4);
 
   const retailOnly = await selectCodexDatabase({ candidates: discovered, packageHint: 'OpenAI.Codex', ClassicLevel });
   assert.equal(retailOnly.chosen.dbPath, retailDb);
@@ -776,7 +779,7 @@ test('auto-discovers Codex packages (retail, Beta, roaming) and picks the cache 
   assert.equal(betaOnly.chosen.dbPath, betaDb);
   const familyHint = await selectCodexDatabase({ candidates: discovered, packageHint: 'OpenAI.CodexBeta_2p2nqsd0c76g0', ClassicLevel });
   assert.equal(familyHint.chosen.dbPath, betaDb);
-  await assert.rejects(() => selectCodexDatabase({ candidates: discovered, packageHint: 'OpenAI.CodexCanary', ClassicLevel }), /--package/);
+  await assert.rejects(() => selectCodexDatabase({ candidates: discovered, packageHint: 'OpenAI.CodexNightly', ClassicLevel }), /--package/);
 
   // Probing works on temporary copies and never touches the originals.
   const after = await readDb(betaDb);

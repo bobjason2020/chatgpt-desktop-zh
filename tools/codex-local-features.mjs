@@ -182,12 +182,20 @@ export function discoverCodexDatabases({ localAppData = process.env.LOCALAPPDATA
       if (!dir.isDirectory() || !/^OpenAI\.Codex/i.test(dir.name)) continue;
       const meta = parsePackageDirName(dir.name);
       const localCache = path.join(packagesRoot, dir.name, 'LocalCache');
-      for (const webRoot of [
-        path.join(localCache, 'Roaming', 'Codex', 'web'),
-        path.join(localCache, 'Roaming', 'ChatGPT', 'web'),
-        path.join(localCache, 'Local', 'Codex', 'web'),
-      ]) {
-        for (const dbPath of webProfiles(webRoot)) addCandidate(dbPath, { source: 'store', ...meta });
+      // UserDataDirectoryName is "Codex" in current builds, but do not hard-code
+      // it (or Roaming/ChatGPT): enumerate every <LocalCache>\<Roaming|Local>\
+      // <AppName>\web\<profile>\Default\Local Storage\leveldb. The in-app
+      // browser's own codex-browser-app profile has no Default layer and is
+      // therefore never selected.
+      for (const base of [path.join(localCache, 'Roaming'), path.join(localCache, 'Local')]) {
+        let apps = [];
+        try { apps = fs.readdirSync(base, { withFileTypes: true }); } catch { continue; }
+        for (const app of apps) {
+          if (!app.isDirectory()) continue;
+          for (const dbPath of webProfiles(path.join(base, app.name, 'web'))) {
+            addCandidate(dbPath, { source: 'store', ...meta });
+          }
+        }
       }
     }
   }
